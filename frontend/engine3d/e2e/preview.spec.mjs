@@ -258,11 +258,13 @@ test("top-view pointer snaps an orthogonal wall and keyboard builds only simple 
   await page.setViewportSize({ width: 390, height: 900 });
   await page.addInitScript(() => {
     window.lastFrameDraws = 0;
+    window.planBufferReleases = 0;
     const gl = WebGL2RenderingContext.prototype;
     const clear = gl.clear;
-    const draw = gl.drawElements;
+    const draw = gl.drawElements, remove = gl.deleteBuffer;
     gl.clear = function (...args) { window.lastFrameDraws = 0; return clear.apply(this, args); };
     gl.drawElements = function (...args) { window.lastFrameDraws++; return draw.apply(this, args); };
+    gl.deleteBuffer = function (...args) { window.planBufferReleases++; return remove.apply(this, args); };
   });
   await page.goto("/");
   const frameDraws = () => page.evaluate(() => window.lastFrameDraws);
@@ -280,6 +282,8 @@ test("top-view pointer snaps an orthogonal wall and keyboard builds only simple 
   await expect(editor.getByRole("status")).toContainText("墙段 1 条");
   await editor.getByLabel("绘制模式").selectOption("zone");
   await editor.getByLabel("吸附网格").selectOption("0.1");
+  const undo = editor.getByRole("button", { name: "撤销墙段或区域" });
+  const redo = editor.getByRole("button", { name: "重做墙段或区域" });
   const append = async (x, z) => {
     await editor.getByLabel("X（米）").fill(String(x));
     const zInput = editor.getByLabel("Z（米）");
@@ -294,10 +298,26 @@ test("top-view pointer snaps an orthogonal wall and keyboard builds only simple 
   await editor.getByRole("button", { name: "清除当前草稿" }).click();
   for (const [x, z] of [[0, 0], [4, 0], [4, 3], [0, 3]]) await append(x, z);
   await expect(editor.getByRole("status")).toContainText("当前草稿约 12 平方米");
+  await expect(undo).toBeDisabled();
   await editor.getByRole("button", { name: "闭合区域" }).click();
   await expect(editor.getByRole("listitem")).toContainText("12 平方米");
   await expect(editor.locator(".plan-zone")).toHaveAttribute("points", "0,0 40,0 40,30 0,30");
   await expect(editor.locator(".plan-wall")).toHaveCount(1);
+  await undo.click();
+  await expect(editor.locator(".plan-zone")).toHaveCount(0);
+  await expect(editor.locator(".plan-wall")).toHaveCount(1);
+  const released = () => page.evaluate(() => window.planBufferReleases);
+  const before = await released();
+  await undo.click();
+  await expect(editor.locator(".plan-wall")).toHaveCount(0);
+  await expect.poll(released).toBeGreaterThan(before);
+  await expect.poll(frameDraws).toBe(baselineDraws);
+  await redo.click();
+  await expect(editor.locator(".plan-wall")).toHaveAttribute("points", "0,0 40,0");
+  await expect.poll(frameDraws).toBeGreaterThan(baselineDraws);
+  await redo.click();
+  await expect(editor.locator(".plan-zone")).toHaveAttribute("points", "0,0 40,0 40,30 0,30");
+  await expect(editor.getByRole("listitem")).toHaveText("区域 2：12 平方米");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
 
@@ -537,6 +557,72 @@ test("Studio locally imports and exports a versioned draft and rejects invalid g
   const bytes = [];
   for await (const value of stream) bytes.push(value);
   expect(JSON.parse(Buffer.concat(bytes).toString("utf8"))).toEqual(draft);
+});
+
+test("floorplan history preserves typed wall starts and round-trips wrapped zone IDs", async ({ page }) => {
+  await page.goto("/");
+  const files = page.getByRole("region", { name: "场景草稿文件" });
+  const file = files.getByLabel("读取场景草稿");
+  const editor = page.getByRole("region", { name: "顶视平面绘图" });
+  const undo = editor.getByRole("button", { name: "撤销墙段或区域" });
+  const redo = editor.getByRole("button", { name: "重做墙段或区域" });
+  const clear = editor.getByRole("button", { name: "清除当前草稿" });
+  const z = editor.getByLabel("Z（米）");
+  const append = async (x, y) => {
+    await editor.getByLabel("X（米）").fill(String(x));
+    await z.fill(String(y));
+    await z.press("Enter");
+  };
+  const load = (buffer) => file.setInputFiles({ name: "history.json", mimeType: "application/json", buffer });
+  const draft = {
+    snapshotVersion: 1,
+    scene: { schemaVersion: 1, screenId: "history-test", devices: [
+      { id: "synthetic", label: "合成设备", primitive: "box", position: [0, 0, 0], size: [1, 2, 3], state: "normal" },
+    ] },
+    floorplan: {
+      walls: [{ id: 10000, start: [-20, 0], end: [-10, 0] }],
+      zones: [{ id: 1, points: [[-30, 0], [-20, 0], [-30, 10]] }],
+    },
+  };
+  await load(Buffer.from(JSON.stringify(draft)));
+  await expect(files.getByRole("status")).toContainText("已读取 history-test");
+  await expect(undo).toBeDisabled();
+  await editor.getByLabel("绘制模式").selectOption("zone");
+  for (const point of [[0, 0], [2, 0], [0, 2]]) await append(...point);
+  await editor.getByRole("button", { name: "闭合区域" }).click();
+  await expect(editor.getByRole("listitem").last()).toHaveText("区域 2：2 平方米");
+  await undo.click();
+  await expect(editor.getByRole("listitem")).toHaveCount(1);
+  await redo.click();
+  await expect(editor.getByRole("listitem").last()).toHaveText("区域 2：2 平方米");
+  await editor.getByLabel("绘制模式").selectOption("wall");
+  await append(1, 3);
+  await append(2, 3);
+  await undo.click(); // The automatic continuation must not block immediate undo.
+  await expect(editor.locator(".plan-wall")).toHaveCount(1);
+  await append(3, 4);
+  await expect(undo).toBeDisabled();
+  await expect(redo).toBeDisabled();
+  await expect(editor.getByRole("status")).toContainText("请完成或清除当前草稿");
+  await expect(editor.locator(".plan-dot")).toHaveAttribute("cx", "30");
+  await clear.click();
+  await expect(redo).toBeEnabled();
+
+  const downloading = page.waitForEvent("download");
+  await files.getByRole("button", { name: "导出场景草稿" }).click();
+  const stream = await (await downloading).createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  const bytes = Buffer.concat(chunks);
+  draft.floorplan.zones.push({ id: 2, points: [[0, 0], [20, 0], [0, 20]] });
+  expect(JSON.parse(bytes.toString("utf8"))).toEqual(draft);
+  await page.reload();
+  await load(bytes);
+  await expect(files.getByRole("status")).toContainText("已读取 history-test");
+  await expect(editor.getByRole("listitem").last()).toHaveText("区域 2：2 平方米");
+  await expect(editor.locator(".plan-wall")).toHaveAttribute("points", "-20,0 -10,0");
+  await expect(undo).toBeDisabled();
+  await expect(redo).toBeDisabled();
 });
 
 async function importPresetDraft(page, kind) {
