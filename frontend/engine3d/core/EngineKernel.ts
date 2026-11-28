@@ -1,8 +1,12 @@
-import { Color, DirectionalLight, GridHelper, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene, Vector3, WebGLRenderer } from "three";
+import { paintPreviewThumbnail } from "./thumbnail.ts";
+import { createVisualReferenceSlot, type ReferencePoint } from "./visualReference.ts";
+import type { SourceUnit } from "./modelUnits.ts";
+import { Color, DirectionalLight, DoubleSide, GridHelper, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene, Vector3, WebGLRenderer } from "three";
 import { buildFloorplanGeometry, type FloorplanGeometrySnapshot } from "./floorplanGeometry.ts";
 import { PreviewSlot } from "./PreviewSlot.ts";
 import type { StaticGlb } from "./glbIntake.ts";
-import { buildSceneObjects } from "./sceneObjects.ts";
+import { fitDeviceCamera, overviewFar } from "./cameraFocus.ts";
+import { buildSceneObjects, type SceneBuildMode } from "./sceneObjects.ts";
 import { resizeFaces, type ResizeFace } from "./equipmentResize.ts";
 import type { DeviceState, ParametricEquipment, SceneDocument } from "../schema/scene.ts";
 
@@ -12,6 +16,7 @@ export function mountEngine(
   canvas: HTMLCanvasElement, sceneDocument: SceneDocument,
   onStatus: (status: RenderStatus) => void,
   onFrame?: () => void,
+  options: { sceneMode?: SceneBuildMode; allowVisualReference?: boolean } = {},
 ) {
   let renderer: WebGLRenderer;
   try {
@@ -22,23 +27,34 @@ export function mountEngine(
   }
   const scene = new Scene();
   scene.background = new Color(0xe6eeec);
-  const camera = new PerspectiveCamera(48, 1, 0.1, 3000);
-  const target = new Vector3();
-  let objects = buildSceneObjects(sceneDocument);
+  const camera = new PerspectiveCamera(48, 1, 0.1, overviewFar);
+  const origin = new Vector3();
+  let focusedId: string | undefined;
+  let objects = buildSceneObjects(sceneDocument, options.sceneMode);
   const grid = new GridHelper(32, 32, 0x668d86, 0xbaccc8);
   const key = new DirectionalLight(0xffffff, 2);
   key.position.set(6, 15, 8);
   scene.add(objects.group, grid, key, new HemisphereLight(0xf0f9ff, 0xa1b7a7, 2));
   const preview = new PreviewSlot();
-  const previewMaterial = new MeshStandardMaterial({ color: 0x247c72, roughness: 0.56 });
+  // Valid local flat meshes may face away from the fixed preview camera.
+  const previewMaterial = new MeshStandardMaterial({ color: 0x247c72, roughness: 0.56, side: DoubleSide });
   let floorplan: ReturnType<typeof buildFloorplanGeometry> | null = null;
   let previewMesh: Mesh | null = null;
+  let visualReference: ReturnType<typeof createVisualReferenceSlot> | null = null;
+  let thumbnail: { target: HTMLCanvasElement; complete: (captured: boolean) => void } | undefined;
+  function cancelThumbnail() {
+    const pending = thumbnail;
+    thumbnail = undefined;
+    pending?.complete(false);
+  }
   function clearModel() {
+    cancelThumbnail();
     if (previewMesh) scene.remove(previewMesh);
     previewMesh = null;
     preview.clear();
     objects.group.visible = true;
     if (floorplan) floorplan.group.visible = true;
+    if (visualReference) visualReference.group.visible = true;
   }
   let frame = 0;
   let disposed = false;
@@ -53,32 +69,44 @@ export function mountEngine(
     frame = requestAnimationFrame(() => {
       frame = 0;
       const { clientWidth: width, clientHeight: height } = canvas;
-      if (!width || !height) return;
+      if (!width || !height) { cancelThumbnail(); return; }
       const ratio = Math.min(window.devicePixelRatio || 1, 2);
       if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio);
       if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
         renderer.setSize(width, height, false);
       }
       camera.aspect = width / height;
-      camera.updateProjectionMatrix();
+      const device = previewMesh ?? (focusedId === undefined ? undefined : objects.devices.get(focusedId));
+      if (device) fitDeviceCamera(camera, device);
+      else {
+        camera.far = overviewFar;
+        camera.position.set(16, 14, 19);
+        camera.lookAt(origin);
+        camera.updateProjectionMatrix();
+      }
       renderer.render(scene, camera);
+      if (thumbnail) {
+        const { target, complete } = thumbnail;
+        thumbnail = undefined;
+        let captured = false;
+        // Copy the readable frame immediately; no second WebGL context or persistent buffer.
+        try { captured = paintPreviewThumbnail(canvas, target); }
+        catch { /* Do not interrupt the primary renderer. */ }
+        complete(captured);
+      }
       onFrame?.();
     });
   }
   function focus(id?: string) {
     if (disposed) return false;
-    const object = id ? objects.devices.get(id) : undefined;
-    if (id && !object) return false;
-    target.set(0, 0, 0);
-    if (object) target.copy(object.position);
-    camera.position.copy(target).add(new Vector3(...(object ? [6, 5, 7] : [16, 14, 19])));
-    camera.lookAt(target);
+    if (id !== undefined && !objects.devices.has(id)) return false;
+    focusedId = id;
     render();
     return true;
   }
-  const lose = (event: Event) => { event.preventDefault(); lost = true; stop(); onStatus("lost"); };
+  const lose = (event: Event) => { event.preventDefault(); lost = true; stop(); cancelThumbnail(); onStatus("lost"); };
   const restore = () => { lost = false; render(); onStatus("ready"); };
-  const visibility = () => { if (doc.hidden) stop(); else render(); };
+  const visibility = () => { if (doc.hidden) { stop(); cancelThumbnail(); } else render(); };
   const resize = new ResizeObserver(render);
   resize.observe(canvas);
   doc.addEventListener("visibilitychange", visibility);
@@ -125,6 +153,33 @@ export function mountEngine(
         return [{ deviceId: id, face, x, y, axis: [endX - x, endY - y] as [number, number] }];
       });
     },
+    placeVisualReference(model: StaticGlb, unit: SourceUnit, point: ReferencePoint) {
+      if (disposed || lost || !options.allowVisualReference) return false;
+      if (visualReference) visualReference.replace(model, unit, point);
+      else {
+        const next = createVisualReferenceSlot();
+        try { next.replace(model, unit, point); }
+        catch (failure) { next.dispose(); throw failure; }
+        visualReference = next;
+        scene.add(next.group);
+      }
+      visualReference.group.visible = !preview.current;
+      render();
+      return true;
+    },
+    removeVisualReference() {
+      if (!visualReference) return;
+      visualReference.dispose();
+      visualReference = null;
+      render();
+    },
+    cancelPreviewThumbnail: cancelThumbnail,
+    requestPreviewThumbnail(target: HTMLCanvasElement, complete: (captured: boolean) => void) {
+      if (disposed || lost || doc.hidden || !preview.current || thumbnail || !canvas.clientWidth || !canvas.clientHeight) return false;
+      thumbnail = { target, complete };
+      render();
+      return true;
+    },
     showModel(model: StaticGlb) {
       if (disposed) return false;
       if (model === preview.current) return true;
@@ -139,10 +194,8 @@ export function mountEngine(
       previewMesh = mesh;
       objects.group.visible = false;
       if (floorplan) floorplan.group.visible = false;
+      if (visualReference) visualReference.group.visible = false;
       scene.add(mesh);
-      target.set(0, model.metrics.dimensions[1] * scale / 2, 0);
-      camera.position.copy(target).add(new Vector3(8, 6, 9));
-      camera.lookAt(target);
       render();
       return true;
     },
@@ -154,7 +207,7 @@ export function mountEngine(
     replaceScene(next: SceneDocument) {
       if (disposed) return false;
       const previous = objects;
-      objects = buildSceneObjects(next);
+      objects = buildSceneObjects(next, options.sceneMode);
       scene.remove(previous.group);
       previous.dispose();
       objects.group.visible = !preview.current;
@@ -177,6 +230,8 @@ export function mountEngine(
       canvas.removeEventListener("webglcontextrestored", restore);
       clearModel();
       previewMaterial.dispose();
+      visualReference?.dispose();
+      visualReference = null;
       floorplan?.dispose();
       floorplan = null;
       objects.dispose();

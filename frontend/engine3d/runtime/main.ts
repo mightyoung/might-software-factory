@@ -1,18 +1,19 @@
-import { mountSyntheticVideo } from "./video.ts";
+import { mountAssetVerification } from "./assetVerification.ts";
 import { mountPublication } from "./publication.ts";
 import { mountTourEditor } from "./tourEditor.ts";
 import { createPlayerSnapshot } from "../schema/playerSnapshot.ts";
+import { mountSyntheticVideo } from "./video.ts";
 import { MAX_STUDIO_BYTES, parseStudioSnapshot, serializeStudioSnapshot, hudKeys, type HudKey } from "../schema/studioSnapshot.ts";
-import { mountPrefabPlacement } from "./prefabPlacement.ts";
-import { placePrefab, type PrefabPlacement } from "../core/prefabPlacement.ts";
+import { mountPrefabPlacement, mountPrefabRelocation, mountPrefabRemoval } from "./prefabPlacement.ts";
+import { placePrefab, relocatePrefab, removePrefab, type PrefabPlacement } from "../core/prefabPlacement.ts";
 import { mountFloorplanEditor } from "./floorplanEditor.ts";
 import { mountResizeGizmo } from "./resizeGizmo.ts";
-import { resizeEquipment, type ResizeFace } from "../core/equipmentResize.ts";
+import { resizeEquipment, resizeFaces, type ResizeFace } from "../core/equipmentResize.ts";
 import { inspectPreviewUnits, type SourceUnit } from "../core/modelUnits.ts";
 import { LocalAssetBank } from "../core/LocalAssetBank.ts";
-import { MAX_GLB_BYTES, openStaticGlb, type StaticGlb } from "../core/glbIntake.ts";
+import { MAX_GLB_BYTES, openStaticGlb, type StaticGlb, type StaticGlbNode } from "../core/glbIntake.ts";
 import { mountEngine, type RenderStatus } from "../core/EngineKernel.ts";
-import { SceneDocumentSchema } from "../schema/scene.ts";
+import { SceneDocumentSchema, type ParametricEquipment, type SceneDocument } from "../schema/scene.ts";
 
 let sample = SceneDocumentSchema.parse({
   schemaVersion: 1, screenId: "sample-workshop",
@@ -43,13 +44,18 @@ const messages: Record<RenderStatus, string> = {
   unavailable: "此设备无法使用 WebGL 2。请使用二维设备列表。",
 };
 let updateGizmo = () => {};
+let renderStatus: RenderStatus = "unavailable";
+let onThumbnailStatus = () => {};
+let cancelGizmo = () => {};
 const engine = mountEngine(canvas, sample, (state) => {
+  renderStatus = state;
   status.textContent = messages[state];
+  onThumbnailStatus();
   overview.disabled = state !== "ready";
   // Do not remove a temporarily lost canvas while the browser is restoring it.
   canvas.hidden = state === "unavailable";
   if (state !== "ready") updateGizmo();
-}, () => updateGizmo());
+}, () => updateGizmo(), { allowVisualReference: true });
 
 const buttons = new Map<string, HTMLButtonElement>();
 const placedPrefabs = new Map<string, PrefabPlacement>();
@@ -76,8 +82,15 @@ const bank = new LocalAssetBank();
 const bankList = document.querySelector<HTMLUListElement>("#model-bank")!;
 const bankInfo = document.querySelector<HTMLParagraphElement>("#model-bank-info")!;
 const saveModel = document.querySelector<HTMLButtonElement>("#save-model")!;
+const exportAssets = document.querySelector<HTMLButtonElement>("#export-asset-metadata")!;
+exportAssets.addEventListener("click", () => {
+  const manifest = bank.manifest();
+  if (manifest.assets.length) downloadSnapshot(JSON.stringify(manifest, null, 2), "might-local-asset-metadata-v1.json");
+});
 function renderBank() {
-  bankList.replaceChildren(...bank.list().map((asset) => {
+  const assets = bank.list();
+  exportAssets.hidden = assets.length === 0;
+  bankList.replaceChildren(...assets.map((asset) => {
     const row = document.createElement("li");
     const load = document.createElement("button"), remove = document.createElement("button");
     load.type = remove.type = "button";
@@ -85,7 +98,11 @@ function renderBank() {
     remove.textContent = `移除 ${asset.name}`;
     load.addEventListener("click", () => {
       const bytes = bank.read(asset.id);
-      if (bytes) { readVersion++; error(); showLocalModel(asset.name, bytes); }
+      if (bytes) {
+        readVersion++;
+        error();
+        showLocalModel(asset.name, bytes, asset.sourceUnit);
+      }
     });
     remove.addEventListener("click", () => {
       bank.remove(asset.id);
@@ -93,7 +110,11 @@ function renderBank() {
       bankInfo.textContent = `已从会话模型库移除 ${asset.name}。`;
       bankInfo.focus();
     });
-    row.append(load, " ", remove);
+    const info = document.createElement("p");
+    const unit = asset.sourceUnit === "mm" ? "毫米" : "米";
+    const sizes = asset.dimensionsMetres.map((value) => Number(value.toFixed(6))).join(" × ");
+    info.textContent = `源单位：${unit}；${sizes} 米；${asset.metrics.triangles} 个三角面；SHA-256 ${asset.id.slice(0, 12)}…`;
+    row.append(load, " ", remove, info);
     return row;
   }));
 }
@@ -103,9 +124,10 @@ saveModel.addEventListener("click", async () => {
   saveModel.disabled = true;
   try {
     const existing = new Set(bank.list().map((asset) => asset.id));
-    const stored = await bank.register(current.name, current.source);
+    const sourceUnit: SourceUnit = modelUnit.value === "mm" ? "mm" : "m";
+    const stored = await bank.register(current.name, current.source, sourceUnit);
     renderBank();
-    bankInfo.textContent = existing.has(stored.id) ? `文件内容相同，沿用 ${stored.name}。`
+    bankInfo.textContent = existing.has(stored.id) ? `文件内容相同，沿用 ${stored.name} 及首次登记的源单位。`
       : `已留存 ${stored.name}。模型库共 ${bank.list().length} 个。`;
   } catch (cause) {
     bankInfo.textContent = cause instanceof Error ? cause.message : "无法加入会话模型库。";
@@ -113,11 +135,60 @@ saveModel.addEventListener("click", async () => {
     saveModel.disabled = false;
   }
 });
-function showLocalModel(name: string, source: ArrayBuffer) {
+const hierarchy = document.querySelector<HTMLDetailsElement>("#model-hierarchy")!;
+const nodes = document.querySelector("#model-nodes")!;
+function showHierarchy(roots: readonly StaticGlbNode[] = []) {
+  function row(node: StaticGlbNode): HTMLLIElement {
+    const entry = document.createElement("li");
+    const mesh = node.mesh;
+    entry.textContent = `节点 #${node.index}${node.name ? ` · ${node.name}` : ""}`
+      + (mesh ? ` / 网格 #${mesh.index}${mesh.name ? ` · ${mesh.name}` : ""}（${mesh.vertices} 顶点，${mesh.triangles} 面）` : "");
+    if (node.children.length) {
+      const children = document.createElement("ul");
+      children.append(...node.children.map(row));
+      entry.append(children);
+    }
+    return entry;
+  }
+  nodes.replaceChildren(...roots.map(row));
+  hierarchy.hidden = !roots.length;
+  hierarchy.open = false;
+}
+const thumbnailCanvas = document.querySelector<HTMLCanvasElement>("#model-thumbnail")!;
+const thumbnailButton = document.querySelector<HTMLButtonElement>("#model-thumbnail-button")!;
+const thumbnailMessage = document.getElementById("model-thumbnail-status")!;
+function resetThumbnail() {
+  engine?.cancelPreviewThumbnail();
+  thumbnailCanvas.hidden = true;
+  thumbnailCanvas.getContext("2d")?.clearRect(0, 0, thumbnailCanvas.width, thumbnailCanvas.height);
+  thumbnailButton.hidden = !inspection?.rendered;
+  thumbnailButton.disabled = renderStatus !== "ready";
+  thumbnailMessage.textContent = inspection?.rendered && renderStatus === "lost"
+    ? "三维视口中断，恢复后可重新生成缩略图。" : "";
+}
+onThumbnailStatus = resetThumbnail;
+thumbnailButton.addEventListener("click", () => {
+  const selected = inspection;
+  if (!selected?.rendered || thumbnailButton.disabled) return;
+  resetThumbnail();
+  thumbnailButton.disabled = true;
+  thumbnailMessage.textContent = "正在生成缩略图…";
+  const finish = (captured: boolean) => {
+    if (inspection !== selected) return;
+    thumbnailButton.disabled = renderStatus !== "ready";
+    thumbnailCanvas.hidden = !captured;
+    thumbnailMessage.textContent = captured ? "已生成 128 × 96 像素的临时缩略图。" : "当前无法生成缩略图。";
+  };
+  if (!engine?.requestPreviewThumbnail(thumbnailCanvas, finish)) finish(false);
+});
+function showLocalModel(name: string, source: ArrayBuffer, sourceUnit: SourceUnit = "m") {
   const model = openStaticGlb(source);
   const rendered = engine?.showModel(model);
   if (!rendered) model.dispose();
+  modelUnit.value = sourceUnit;
   inspection = { name, metrics: model.metrics, rendered: Boolean(rendered), source };
+  resetThumbnail();
+  showHierarchy(model.hierarchy);
   displayInspection();
   displayWallStatus();
   modelClose.hidden = false;
@@ -133,19 +204,29 @@ function displayInspection() {
   unitWarning.textContent = report.checkUnits ? "最大边超过 500 米。请核对源单位，系统不会自动换算。" : "";
   unitWarning.hidden = !report.checkUnits;
 }
-modelUnit.addEventListener("change", displayInspection);
+modelUnit.addEventListener("change", () => { resetThumbnail(); displayInspection(); });
+type Device = SceneDocument["devices"][number];
+const isPresetConveyor = (device: Device): device is Extract<Device, { equipment: ParametricEquipment }> =>
+  device.id === "conveyor-04" && "equipment" in device && device.equipment.kind === "CONVEYOR";
 const selectedParametric = () => sample.devices.find((item) =>
   item.id === selected && "equipment" in item && !placedPrefabs.has(item.id));
+const canResizeFace = (kind: ParametricEquipment["kind"], face: ResizeFace) =>
+  face === "+Y" || (resizeFaces.includes(face) && (kind === "CONVEYOR" || kind === "CORRIDOR"));
 function displayResize() {
   const item = selectedParametric();
   resizeTool.hidden = !item;
   if (!item || !("equipment" in item)) return;
+  for (const option of resizeFace.options) {
+    option.disabled = !canResizeFace(item.equipment.kind, option.value as ResizeFace);
+  }
+  if (!canResizeFace(item.equipment.kind, resizeFace.value as ResizeFace)) resizeFace.value = "+Y";
   const { length, width, height } = item.equipment.dimensions;
   resizeResult.textContent = `长 ${length} · 宽 ${width} · 高 ${height} 米。`;
 }
 function adjustSelected(delta: number, face = resizeFace.value as ResizeFace) {
   const item = selectedParametric();
   if (!item || !("equipment" in item)) return;
+  if (!canResizeFace(item.equipment.kind, face)) { displayResize(); return; }
   const change = resizeEquipment(item.equipment, face, delta);
   const [dx, dy, dz] = change.positionDelta;
   const [x, y, z] = item.position;
@@ -157,9 +238,10 @@ function adjustSelected(delta: number, face = resizeFace.value as ResizeFace) {
   if (!updated.success) { resizeResult.textContent = "尺寸调整会超出场景范围。"; return; }
   sample = updated.data;
   closeModel();
+  cancelGizmo();
   engine?.replaceScene(sample);
   engine?.focus(item.id);
-  if (item.id === "conveyor-04") { lengthSelect.selectedIndex = change.dimensions.length === 4 ? 0 : change.dimensions.length === 8 ? 1 : -1; rebuild.textContent = `当前长度：${change.dimensions.length} 米。`; }
+  if (isPresetConveyor(item)) displayConveyorPreset();
   displayResize();
 }
 document.querySelector("#resize-in")!.addEventListener("click", () => adjustSelected(-0.5));
@@ -172,6 +254,8 @@ function closeModel() {
   readVersion++;
   engine?.hideModel(selected);
   inspection = null;
+  resetThumbnail();
+  showHierarchy();
   displayInspection();
   displayWallStatus();
   modelClose.hidden = true;
@@ -198,13 +282,44 @@ modelInput.addEventListener("change", async () => {
       ? cause.message : "无法读取该本地文件。");
   }
 });
-function selectDevice(device?: typeof sample.devices[number]) {
+const showPrefabRelocation = mountPrefabRelocation((metres) => {
+  const pin = selected ? placedPrefabs.get(selected) : undefined;
+  if (!pin) throw new Error("请选择本页放置的组件实例。");
+  const moved = relocatePrefab(sample, pin, metres);
+  if (engine && !engine.replaceScene(moved.scene)) throw new Error("无法更新当前三维场景。");
+  sample = moved.scene;
+  placedPrefabs.set(pin.deviceId, moved.placement);
+  showPrefabRemoval(moved.placement);
+  return moved.placement;
+});
+const showPrefabRemoval = mountPrefabRemoval((pin) => {
+  if (selected !== pin.deviceId || placedPrefabs.get(pin.deviceId) !== pin) throw new Error("所选组件实例已变化。");
+  const tour = tourEditor.snapshot();
+  const next = removePrefab(sample, pin, tour);
+  // Scene replacement disposes the old scene resources only on success.
+  if (engine && !engine.replaceScene(next)) throw new Error("无法更新当前三维场景。");
+  sample = next;
+  placedPrefabs.delete(pin.deviceId);
+  buttons.get(pin.deviceId)?.closest("li")?.remove();
+  buttons.delete(pin.deviceId);
+  tourEditor.setScene(sample, tour);
+  updateDeviceSelection();
+  engine?.focus();
+  displayResize();
+  (buttons.values().next().value ?? overview).focus();
+});
+function updateDeviceSelection(device?: typeof sample.devices[number]) {
   const pin = device ? placedPrefabs.get(device.id) : undefined;
   const dimensions = device && "equipment" in device ? device.equipment.dimensions : undefined;
   selection.textContent = device ? `已选：${device.label} · ${labels[device.state]}`
     + (pin && dimensions ? ` · ${pin.prefabId} · v${pin.version} · 长 ${dimensions.length} 米` : "") : "未选中设备。";
   for (const [id, button] of buttons) button.setAttribute("aria-pressed", String(id === device?.id));
   selected = device?.id;
+  showPrefabRelocation(pin);
+  showPrefabRemoval(pin);
+}
+function selectDevice(device?: typeof sample.devices[number]) {
+  updateDeviceSelection(device);
   closeModel();
   displayResize();
 }
@@ -228,35 +343,61 @@ renderDevices();
 mountPrefabPlacement((template, metres) => {
   while (sample.devices.some(({ id }) => id === `prefab-instance-${nextPrefabId}`)) nextPrefabId++;
   const result = placePrefab(sample, template, `prefab-instance-${nextPrefabId}`, metres);
+  cancelGizmo();
   if (engine && !engine.replaceScene(result.scene)) throw new Error("无法更新当前三维场景。");
   nextPrefabId++;
   sample = result.scene;
+  tourEditor.setScene(sample);
   placedPrefabs.set(result.device.id, result.placement);
   registerDeviceButton(result.device, result.placement);
-  tourEditor.setScene(sample);
   selectDevice(result.device);
   return result.placement;
 });
 overview.addEventListener("click", () => selectDevice());
+const conveyorTool = document.querySelector<HTMLFieldSetElement>("#conveyor-tool")!;
 const lengthSelect = document.querySelector<HTMLSelectElement>("#conveyor-length")!;
 const rebuild = document.querySelector<HTMLParagraphElement>("#conveyor-rebuild")!;
+const customLength = new Option();
+customLength.disabled = true;
+function displayConveyorPreset() {
+  const conveyor = sample.devices.find(isPresetConveyor);
+  conveyorTool.hidden = !conveyor;
+  if (!conveyor) return;
+  const { length } = conveyor.equipment.dimensions;
+  if (length === 4 || length === 8) {
+    customLength.remove();
+  } else {
+    customLength.value = String(length);
+    customLength.text = `${length}（自定义）`;
+    lengthSelect.prepend(customLength);
+  }
+  lengthSelect.value = String(length);
+  rebuild.textContent = `当前长度：${length} 米。`;
+}
+displayConveyorPreset();
 lengthSelect.addEventListener("change", () => {
+  const conveyor = sample.devices.find(isPresetConveyor);
   const length = Number(lengthSelect.value);
-  if (length !== 4 && length !== 8) return;
+  if (!conveyor || (length !== 4 && length !== 8) || length === conveyor.equipment.dimensions.length) return;
   sample = SceneDocumentSchema.parse({
     ...sample,
-    devices: sample.devices.map((device) => "equipment" in device && device.id === "conveyor-04"
-      ? { ...device, equipment: { ...device.equipment, dimensions: { ...device.equipment.dimensions, length } } }
+    devices: sample.devices.map((device) => device === conveyor
+      ? { ...conveyor, equipment: { ...conveyor.equipment, dimensions: { ...conveyor.equipment.dimensions, length } } }
       : device),
   });
+  cancelGizmo();
   engine?.replaceScene(sample);
-  rebuild.textContent = `当前长度：${length} 米。`;
+  displayConveyorPreset();
   displayResize();
 });
-updateGizmo = mountResizeGizmo(document.querySelector("#resize-gizmo")!, () => {
+const gizmo = mountResizeGizmo(document.querySelector("#resize-gizmo")!, canvas, () => {
   const item = selectedParametric();
-  return item && "equipment" in item ? engine?.projectedHandles(item.id, item.equipment.dimensions) ?? [] : [];
+  if (!item || !("equipment" in item)) return [];
+  const { kind, dimensions } = item.equipment;
+  return engine?.projectedHandles(item.id, dimensions).filter(({ face }) => canResizeFace(kind, face)) ?? [];
 }, (delta, face, id) => { if (selected === id) adjustSelected(delta, face); });
+updateGizmo = gizmo.update;
+cancelGizmo = gizmo.cancel;
 window.addEventListener("pagehide", (event) => {
   if (!event.persisted) { readVersion++; engine?.dispose(); }
 });
@@ -320,22 +461,18 @@ importDraft.addEventListener("change", async () => {
     if (mine !== snapshotRevision) return;
     const next = parseStudioSnapshot(raw);
     // Validate all shapes before mutating either visible editor.
+    visualReference.resetScene();
     sample = next.scene;
-    // The file stores copied devices, not page-only prefab pins. Never reuse stale provenance.
+    // Scene files contain device values, not session-local prefab pins.
     placedPrefabs.clear();
+    nextPrefabId = 1;
     renderDevices();
     selectDevice();
     engine?.replaceScene(sample);
     planEditor.restore(next.floorplan);
     tourEditor.setScene(sample, next.cameraTour ?? []);
     restoreHud(next.hudWidgets ?? hudKeys);
-    const conveyor = sample.devices.find((device) => device.id === "conveyor-04" && "equipment" in device);
-    document.querySelector<HTMLElement>("#conveyor-tool")!.hidden = !conveyor;
-    if (conveyor && "equipment" in conveyor) {
-      const { length } = conveyor.equipment.dimensions;
-      lengthSelect.value = String(length);
-      rebuild.textContent = `当前长度：${length} 米。`;
-    }
+    displayConveyorPreset();
     snapshotError();
     draftStatus.textContent = `已读取 ${sample.screenId}，共 ${sample.devices.length} 个设备。`;
   } catch (cause) {
@@ -344,5 +481,18 @@ importDraft.addEventListener("change", async () => {
 });
 
 mountSyntheticVideo();
+
 mountPublication(() => ({ screenId: sample.screenId,
   raw: () => serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud()) }), downloadSnapshot);
+
+
+const visualReference = mountAssetVerification((asset, bytes, point) => {
+  const candidate = openStaticGlb(bytes);
+  let owned = false;
+  try {
+    owned = engine?.placeVisualReference(candidate, asset.sourceUnit, point) ?? false;
+    if (owned) resetThumbnail();
+    if (!owned) throw new Error("三维视口不可用，无法放置参考。");
+    closeModel();
+  } finally { if (!owned) candidate.dispose(); }
+}, () => { engine?.removeVisualReference(); resetThumbnail(); });
