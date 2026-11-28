@@ -14,6 +14,9 @@ test("synthetic tenant permissions and expected versions protect offline publica
   await publish.click();
   await expect(alert).toContainText("无权");
   await actor.selectOption("a-writer");
+  const hud = page.getByRole("group", { name: "放映指标卡" });
+  await hud.getByRole("checkbox", { name: "告警" }).uncheck();
+  await hud.getByRole("checkbox", { name: "墙体" }).uncheck();
   await publish.click();
   await expect(panel.getByRole("status")).toContainText("合成发布成功：第 1 版");
   await panel.getByLabel("预期版本").fill("0");
@@ -31,6 +34,10 @@ test("synthetic tenant permissions and expected versions protect offline publica
   await download.click();
   const file = await downloading;
   expect(file.suggestedFilename()).toBe("might-published-test.json");
+  const chunks = [];
+  for await (const chunk of await file.createReadStream()) chunks.push(chunk);
+  const envelope = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  expect(JSON.parse(envelope.draft).hudWidgets).toEqual(["devices", "zones"]);
   await actor.selectOption("b-reader");
   await expect(download).toBeDisabled();
 });
