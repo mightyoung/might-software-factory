@@ -46,3 +46,86 @@ test("rejects closed self-intersections, duplicates, and degenerate inputs witho
     assert.equal(tool.points.length, 0);
   }
 });
+
+test("undo and redo stable committed walls and zones without replacing the open polygon", () => {
+  const draft = new FloorplanDraft();
+  draft.add([0, 0]); draft.add([4, 0]);
+  const wall = draft.walls[0];
+  draft.setMode("zone");
+  draft.add([0, 0]); draft.add([4, 0]); draft.add([0, 3]);
+  assert.equal(draft.canUndo, false);
+  assert.equal(draft.undo(), false);
+  assert.equal(draft.points.length, 3);
+  const zone = draft.finishZone();
+  assert.equal(draft.undo(), true);
+  assert.deepEqual(draft.walls, [wall]);
+  assert.deepEqual(draft.zones, []);
+  assert.equal(draft.undo(), true);
+  assert.deepEqual(draft.walls, []);
+  assert.equal(draft.redo(), true);
+  assert.equal(draft.redo(), true);
+  assert.deepEqual(draft.walls, [wall]);
+  assert.deepEqual(draft.zones, [zone]);
+  draft.undo();
+  draft.setMode("wall");
+  draft.add([0, 0]); draft.add([0, 4]);
+  assert.equal(draft.canRedo, false);
+  assert.ok(draft.walls[1].id > zone.id);
+  draft.restore({ walls: draft.walls, zones: draft.zones });
+  assert.equal(draft.canUndo, false);
+  assert.equal(draft.canRedo, false);
+});
+
+test("only recent 20 committed shapes enter history and failed edits never erase redo", () => {
+  const draft = new FloorplanDraft();
+  draft.setGrid("0.1");
+  for (let i = 0; i < 22; i++) draft.add([i / 10, 0]);
+  for (let i = 0; i < 20; i++) assert.equal(draft.undo(), true);
+  assert.equal(draft.canUndo, false);
+  assert.equal(draft.walls.length, 1);
+  draft.add([0, 0]);
+  assert.throws(() => draft.add([0.1, 0]), /已存在/);
+  assert.deepEqual(draft.points, [[0, 0]]);
+  assert.equal(draft.canRedo, false);
+  draft.cancel();
+  assert.equal(draft.canRedo, true);
+});
+
+test("import at the ID limit skips both shape types and preserves IDs through history branching", () => {
+  const draft = new FloorplanDraft();
+  draft.restore({
+    walls: [{ id: 10_000, start: [-10, -10], end: [-10, 0] }],
+    zones: [{ id: 1, points: [[30, 30], [40, 30], [30, 40]], area: 0.5 }],
+  });
+  assert.equal(draft.canUndo, false);
+  draft.add([0, 0]); draft.add([1, 0]);
+  const initial = draft.snapshot();
+  assert.deepEqual(initial.walls.map(({ id }) => id), [10_000, 2]);
+  assert.equal(draft.undo(), true);
+  assert.equal(draft.redo(), true);
+  assert.deepEqual(draft.snapshot(), initial);
+  assert.equal(draft.undo(), true);
+  draft.add([0, 0]); draft.add([2, 0]);
+  assert.deepEqual(draft.walls.map(({ id }) => id), [10_000, 3]);
+  assert.equal(draft.canRedo, false);
+  assert.deepEqual(draft.zones.map(({ id }) => id), [1]);
+});
+
+test("manual wall starts block both history directions, unlike a continuation", () => {
+  const draft = new FloorplanDraft();
+  draft.add([0, 0]); draft.add([1, 0]); draft.add([2, 0]);
+  assert.equal(draft.undo(), true);
+  assert.deepEqual(draft.points, []);
+  assert.equal(draft.canRedo, true);
+  draft.add([3, 2]);
+  assert.equal(draft.canUndo, false);
+  assert.equal(draft.canRedo, false);
+  assert.equal(draft.undo(), false);
+  assert.equal(draft.redo(), false);
+  assert.deepEqual(draft.points, [[30, 20]]);
+  draft.cancel();
+  assert.equal(draft.redo(), true);
+  draft.add([3, 2]); draft.add([4, 2]);
+  assert.deepEqual(draft.walls.at(-1)?.start, [30, 20]);
+  assert.equal(draft.undo(), true);
+});

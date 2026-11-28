@@ -18,10 +18,23 @@ export function mountMeshoptExperiment(display: (name: string, bytes: ArrayBuffe
     worker.onmessageerror = () => port.onmessageerror?.();
     return port;
   });
+  const details = input.closest("details")!;
+  let reader: FileReader | null = null;
+  function read(file: File) {
+    const next = new FileReader();
+    reader = next;
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      next.onload = () => resolve(next.result as ArrayBuffer);
+      next.onerror = next.onabort = () => reject(new Error("无法读取实验模型。"));
+      next.readAsArrayBuffer(file);
+    }).finally(() => { if (reader === next) reader = null; });
+  }
   let revision = 0;
   let showing = false;
   function cancel() {
     revision++;
+    reader?.abort();
+    reader = null;
     client.cancel();
     status.textContent = "";
     close.hidden = !showing;
@@ -30,6 +43,12 @@ export function mountMeshoptExperiment(display: (name: string, bytes: ArrayBuffe
     showing = false;
     cancel();
   }
+  details.addEventListener("toggle", () => {
+    if (!details.open) {
+      if (showing) closePreview();
+      else reset();
+    }
+  });
   close.addEventListener("click", () => {
     const wasShowing = showing;
     reset();
@@ -39,7 +58,7 @@ export function mountMeshoptExperiment(display: (name: string, bytes: ArrayBuffe
   input.addEventListener("change", async () => {
     const file = input.files?.[0];
     input.value = "";
-    if (!file) return;
+    if (!file || !details.open) return;
     invalidateDefault();
     cancel();
     const mine = revision;
@@ -48,7 +67,7 @@ export function mountMeshoptExperiment(display: (name: string, bytes: ArrayBuffe
     try {
       if (!file.name.toLowerCase().endsWith(".glb") || file.size > MESHOPT_INPUT)
         throw new Error("请选择符合实验上限的 .glb 文件。");
-      const bytes = await file.arrayBuffer();
+      const bytes = await read(file);
       if (mine !== revision) return;
       const decoded = await client.run(bytes);
       if (mine !== revision || !decoded) return;

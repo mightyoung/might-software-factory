@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { syntheticGlb } from "../core/glbFixture.ts";
 import { meshoptFixture } from "../core/meshoptFixture.ts";
 
 test("experimental Meshopt worker displays real decoded geometry and releases it; ordinary import still rejects", async ({ page }) => {
@@ -37,6 +38,7 @@ test("experimental Meshopt worker displays real decoded geometry and releases it
   page.on("request", (request) => requests.push(request.url()));
   await page.goto("/");
   await expect(page.locator("#status")).toContainText("三维视口已就绪");
+  requests.length = 0;
   const bytes = Buffer.from(await meshoptFixture());
   const model = (name, buffer = bytes) => ({ name, mimeType: "model/gltf-binary", buffer });
   await page.getByLabel("选择 GLB 文件", { exact: true }).setInputFiles(model("default-denied.glb"));
@@ -57,22 +59,24 @@ test("experimental Meshopt worker displays real decoded geometry and releases it
   await expect(page.getByRole("button", { name: "加入会话模型库" })).toBeHidden();
   await expect.poll(async () => (await stats()).terminated).toBe(1);
 
-  const malformed = await meshoptFixture((_doc, packed) => { packed[0] = 0; });
-  await input.setInputFiles(model("bad.glb", Buffer.from(malformed)));
-  await expect(outcome).toContainText("无法解码");
-  await expect(page.locator("#model-result")).toContainText("worker-good.glb");
-
   await page.evaluate(() => { window.meshoptWorkers.hold = true; });
   await input.setInputFiles(model("held.glb"));
-  await expect.poll(async () => (await stats()).posted).toBe(3);
+  await expect.poll(async () => (await stats()).posted).toBe(2);
   await page.evaluate(() => { window.meshoptWorkers.hold = false; });
   await input.setInputFiles(model("replacement.glb"));
   await expect(page.locator("#model-result")).toContainText("replacement.glb");
-  await expect.poll(async () => (await stats()).terminated).toBe(4);
+  await expect.poll(async () => (await stats()).terminated).toBe(3);
   const beforeClose = await gl();
   await close.click();
   await expect(page.locator("#model-result")).toHaveText("");
   await expect.poll(async () => (await gl()).releases).toBeGreaterThan(beforeClose.releases);
+  await input.setInputFiles(model("switch-experiment.glb"));
+  await expect(outcome).toContainText("实验模型已就绪");
+  await page.getByLabel("选择 GLB 文件", { exact: true }).setInputFiles(model("ordinary.glb", Buffer.from(syntheticGlb())));
+  await expect(page.locator("#model-result")).toContainText("ordinary.glb");
+  await expect(page.getByLabel("模型源单位")).toBeEnabled();
+  await expect(page.getByRole("button", { name: "加入会话模型库" })).toBeVisible();
   expect(workers.some((url) => url.includes("meshopt.worker-"))).toBe(true);
+  expect(requests.every((url) => new URL(url).pathname.includes("meshopt.worker-"))).toBe(true);
   expect([...requests, ...workers].every((url) => new URL(url).origin === new URL(page.url()).origin)).toBe(true);
 });

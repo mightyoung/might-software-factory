@@ -1,5 +1,5 @@
 import { BoxGeometry, Group, Mesh, MeshStandardMaterial } from "three";
-import type { Point } from "./floorplan.ts";
+import { MAX_FLOORPLAN_ID, type Point } from "./floorplan.ts";
 
 export interface FloorplanWallSnapshot {
   readonly id: number;
@@ -24,13 +24,13 @@ function copyPoint(value: Point): Point {
 }
 
 function snapshotWalls(source: FloorplanGeometrySnapshot): FloorplanGeometrySnapshot {
-  if (!Array.isArray(source.walls) || source.walls.length > 100)
+  if (!Array.isArray(source?.walls) || source.walls.length > 100)
     throw new RangeError("最多支持 100 条墙段。");
   const ids = new Set<number>();
   const segments = new Set<string>();
-  const walls = source.walls.map((wall) => {
-    if (!wall || !Number.isSafeInteger(wall.id) || wall.id < 1 || ids.has(wall.id))
-      throw new RangeError("墙段标识必须为唯一正整数。");
+  const walls = Array.from(source.walls, (wall) => {
+    if (!wall || !Number.isSafeInteger(wall.id) || wall.id < 1 || wall.id > MAX_FLOORPLAN_ID || ids.has(wall.id))
+      throw new RangeError("墙段标识必须为 1 至 10000 内的唯一整数。");
     const start = copyPoint(wall.start), end = copyPoint(wall.end);
     const a = start.join(","), b = end.join(",");
     const key = a < b ? a + ":" + b : b + ":" + a;
@@ -61,15 +61,15 @@ export function buildFloorplanGeometry(source: FloorplanGeometrySnapshot): Autho
   group.name = "authored-floorplan";
   const walls = new Map<number, WallMesh>();
   const geometry = snapshot.walls.length ? new BoxGeometry() : null;
-  const material = geometry ? new MeshStandardMaterial({ color: 0x8398a1, roughness: 0.85 }) : null;
+  const material = geometry ? new MeshStandardMaterial({ color: 0x758999, roughness: 0.8 }) : null;
   if (geometry && material) for (const { id, start, end } of snapshot.walls) {
     const [x0, z0] = start, [x1, z1] = end;
-    const dx = x1 - x0, dz = z1 - z0;
+    const dx = (x1 - x0) / 10, dz = (z1 - z0) / 10;
     const wall = new Mesh(geometry, material);
     wall.name = "floorplan-wall:" + id;
     wall.position.set((x0 + x1) / 20, WALL_HEIGHT_M / 2, (z0 + z1) / 20);
     wall.rotation.y = -Math.atan2(dz, dx);
-    wall.scale.set(Math.hypot(dx, dz) / 10, WALL_HEIGHT_M, WALL_THICKNESS_M);
+    wall.scale.set(Math.hypot(dx, dz), WALL_HEIGHT_M, WALL_THICKNESS_M);
     group.add(wall);
     walls.set(id, wall);
   }
