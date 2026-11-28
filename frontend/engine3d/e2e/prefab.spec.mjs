@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { syntheticGlb } from "../core/glbFixture.ts";
 
 test("authoring saves immutable parametric versions, validates the anchor and restores older selections", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });
@@ -120,4 +121,65 @@ test("draft reload preserves prefab values without stale pins or reused instance
   expect(after.filter(({ id }) => id.startsWith("prefab-instance-")).map(({ id }) => id))
     .toEqual(["prefab-instance-1", "prefab-instance-2"]);
   expect(after.find(({ id }) => id === "prefab-instance-2")).toMatchObject({ label: "第二条输送带", equipment: { dimensions: { length: 8 } } });
+});
+
+test("moving a session prefab updates the exported floor position without breaking its tour stop", async ({ page }) => {
+  await page.goto("/");
+  const form = page.locator("#prefab-relocate-form");
+  await expect(form).toBeHidden();
+  await page.getByRole("button", { name: "保存组件版本" }).click();
+  await page.getByLabel("放置 X（米）").fill("2");
+  await page.getByLabel("放置 Z（米）").fill("-3");
+  await page.getByRole("button", { name: "放入合成场景" }).click();
+  await expect(form.getByLabel("移动 X（米）")).toHaveValue("2");
+  await expect(form.getByLabel("移动 Z（米）")).toHaveValue("-3");
+  await page.getByLabel("机位设备").selectOption("prefab-instance-1");
+  await page.getByLabel("机位名称").fill("组件巡检");
+  await page.getByRole("button", { name: "添加机位" }).click();
+  await page.locator('#hud-editor input[value="alarms"]').uncheck();
+  await page.getByLabel("组件长度（米）").fill("8");
+  await page.getByRole("button", { name: "保存组件版本" }).click();
+  await page.getByLabel("选择 GLB 文件").setInputFiles({
+    name: "synthetic-preview.glb", mimeType: "model/gltf-binary", buffer: Buffer.from(syntheticGlb()),
+  });
+  const closePreview = page.getByRole("button", { name: "返回合成场景" });
+  await expect(closePreview).toBeVisible();
+  const { readFile } = await import("node:fs/promises");
+  async function exportDraft() {
+    const pending = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出场景草稿" }).click();
+    return readFile(await (await pending).path());
+  }
+  const before = JSON.parse((await exportDraft()).toString());
+  await form.getByLabel("移动 X（米）").fill("11");
+  await form.evaluate((element) => element.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  await expect(form.locator("#prefab-relocate-message")).toContainText("±10 米");
+  expect(JSON.parse((await exportDraft()).toString())).toEqual(before);
+  await expect(closePreview).toBeVisible();
+
+  await form.getByLabel("移动 X（米）").fill("-6.5");
+  await form.getByLabel("移动 Z（米）").fill("4");
+  await form.getByRole("button", { name: "应用位置" }).click();
+  await expect(form.locator("#prefab-relocate-message")).toContainText("X -6.5、Z 4 米");
+  await expect(page.locator("#selection")).toContainText("conveyor-standard · v1 · 长 4 米");
+  await expect(page.locator("#tour-edit-list")).toContainText("组件巡检");
+  await expect(closePreview).toBeVisible();
+
+  const raw = await exportDraft();
+  const snapshot = JSON.parse(raw.toString());
+  const instances = snapshot.scene.devices.filter((device) => device.id === "prefab-instance-1");
+  expect(instances).toHaveLength(1);
+  expect(instances[0].position).toEqual([-6.5, 0, 4]);
+  expect(snapshot.cameraTour).toEqual([{ deviceId: "prefab-instance-1", label: "组件巡检", dwellSeconds: 3 }]);
+  expect(snapshot.hudWidgets).toEqual(["devices", "walls", "zones"]);
+  expect(snapshot).toEqual({ ...before, scene: { ...before.scene,
+    devices: before.scene.devices.map((device) => device.id === "prefab-instance-1"
+      ? { ...device, position: [-6.5, 0, 4] } : device),
+  } });
+
+  await page.locator("#snapshot-import").setInputFiles({ name: "scene.json", mimeType: "application/json", buffer: raw });
+  await expect(page.locator("#snapshot-status")).toContainText("已读取");
+  await page.locator("#devices").getByRole("button", { name: "标准输送带 · 正常", exact: true }).click();
+  await expect(form).toBeHidden();
+  await expect(page.locator("#tour-edit-list")).toContainText("组件巡检");
 });
