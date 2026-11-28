@@ -1,5 +1,5 @@
 import { Color, OrthographicCamera, Scene, WebGLRenderer } from "three";
-import { createInstancingFixture, MAX_PROBE_DEVICES, type ProbeMode } from "../core/instancingProbe.ts";
+import { createInstancingFixture, MAX_PROBE_DEVICES, type ProbeMode } from "../../../core/instancingProbe.ts";
 
 const canvas = document.querySelector<HTMLCanvasElement>("#probe-canvas")!;
 const run = document.querySelector<HTMLButtonElement>("#run-probe")!;
@@ -11,20 +11,23 @@ camera.position.set(30, 56, 54);
 camera.lookAt(0, 0, 0);
 let renderer: WebGLRenderer | undefined;
 let contextLost = false;
+let completedRuns = 0;
 const report = (id: string, value: string) => { document.getElementById("probe-" + id)!.textContent = value; };
 
 function compare(mode: ProbeMode, current: WebGLRenderer) {
+  const before = current.info.memory.geometries;
   const fixture = createInstancingFixture(mode, MAX_PROBE_DEVICES);
   scene.add(fixture.group);
   try {
     current.render(scene, camera);
     const { calls, triangles } = current.info.render;
+    const during = current.info.memory.geometries;
     return { calls, triangles, cleanup() {
       fixture.dispose();
       // Re-render an empty scene with the same live renderer so its cache
       // cannot mask tracked geometry still retained by this fixture.
       current.render(scene, camera);
-      return { trackedGeometries: current.info.memory.geometries, released: fixture.releaseCounts() };
+      return { trackedGeometries: [before, during, current.info.memory.geometries], released: fixture.releaseCounts() };
     } };
   } catch (failure) {
     fixture.dispose();
@@ -44,8 +47,9 @@ run.addEventListener("click", () => {
     report("draws-individual", String(individual.calls));
     report("draws-instanced", String(instanced.calls));
     report("triangles", `${individual.triangles} / ${instanced.triangles}`);
-    report("geometry", `${afterIndividual.trackedGeometries} / ${afterInstanced.trackedGeometries}`);
+    report("geometry", `${afterIndividual.trackedGeometries.join(" → ")} / ${afterInstanced.trackedGeometries.join(" → ")}`);
     report("disposals", `${afterIndividual.released.geometry + afterInstanced.released.geometry} / ${afterIndividual.released.material + afterInstanced.released.material} / ${afterInstanced.released.instance}`);
+    status.setAttribute("data-completed-runs", String(++completedRuns));
     status.textContent = "对比完成。";
   } catch {
     status.textContent = "此浏览器无法运行 WebGL 探针。";

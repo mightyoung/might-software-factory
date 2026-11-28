@@ -1,15 +1,24 @@
 import { expect, test } from "@playwright/test";
+import { probeURL } from "./fixtures/instancing/endpoint.mjs";
 
-test("real software WebGL counts 500 draws vs one and releases tracked geometry on every replacement", async ({ page }) => {
-  await page.goto("/probe.html");
+test("software WebGL renders equivalent geometry with 500 draws vs one and releases both modes twice", async ({ page }) => {
+  const external = [];
+  const sameOrigin = new URL(probeURL).origin;
+  page.on("request", (request) => {
+    if (new URL(request.url()).origin !== sameOrigin) external.push(request.url());
+  });
+  await page.goto(probeURL);
   const run = page.getByRole("button", { name: "对比绘制" });
-  for (let i = 0; i < 2; i++) {
+  const status = page.getByRole("status");
+  for (const count of [1, 2]) {
     await run.click();
-    await expect(page.getByRole("status")).toHaveText("对比完成。");
+    await expect(status).toHaveText("对比完成。");
+    await expect(status).toHaveAttribute("data-completed-runs", String(count));
     await expect(page.locator("#probe-draws-individual")).toHaveText("500");
     await expect(page.locator("#probe-draws-instanced")).toHaveText("1");
     await expect(page.locator("#probe-triangles")).toHaveText("6000 / 6000");
-    await expect(page.locator("#probe-geometry")).toHaveText("0 / 0");
+    await expect(page.locator("#probe-geometry")).toHaveText("0 → 1 → 0 / 0 → 1 → 0");
     await expect(page.locator("#probe-disposals")).toHaveText("2 / 2 / 1");
   }
+  expect(external).toEqual([]);
 });
