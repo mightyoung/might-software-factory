@@ -4,8 +4,8 @@ import { mountTourEditor } from "./tourEditor.ts";
 import { createPlayerSnapshot } from "../schema/playerSnapshot.ts";
 import { mountSyntheticVideo } from "./video.ts";
 import { MAX_STUDIO_BYTES, parseStudioSnapshot, serializeStudioSnapshot, hudKeys, type HudKey } from "../schema/studioSnapshot.ts";
-import { mountPrefabPlacement, mountPrefabRelocation } from "./prefabPlacement.ts";
-import { placePrefab, relocatePrefab, type PrefabPlacement } from "../core/prefabPlacement.ts";
+import { mountPrefabPlacement, mountPrefabRelocation, mountPrefabRemoval } from "./prefabPlacement.ts";
+import { placePrefab, relocatePrefab, removePrefab, type PrefabPlacement } from "../core/prefabPlacement.ts";
 import { mountFloorplanEditor } from "./floorplanEditor.ts";
 import { mountResizeGizmo } from "./resizeGizmo.ts";
 import { resizeEquipment, resizeFaces, type ResizeFace } from "../core/equipmentResize.ts";
@@ -235,9 +235,26 @@ const showPrefabRelocation = mountPrefabRelocation((metres) => {
   if (engine && !engine.replaceScene(moved.scene)) throw new Error("无法更新当前三维场景。");
   sample = moved.scene;
   placedPrefabs.set(pin.deviceId, moved.placement);
+  showPrefabRemoval(moved.placement);
   return moved.placement;
 });
-function selectDevice(device?: typeof sample.devices[number]) {
+const showPrefabRemoval = mountPrefabRemoval((pin) => {
+  if (selected !== pin.deviceId || placedPrefabs.get(pin.deviceId) !== pin) throw new Error("所选组件实例已变化。");
+  const tour = tourEditor.snapshot();
+  const next = removePrefab(sample, pin, tour);
+  // Scene replacement disposes the old scene resources only on success.
+  if (engine && !engine.replaceScene(next)) throw new Error("无法更新当前三维场景。");
+  sample = next;
+  placedPrefabs.delete(pin.deviceId);
+  buttons.get(pin.deviceId)?.closest("li")?.remove();
+  buttons.delete(pin.deviceId);
+  tourEditor.setScene(sample, tour);
+  updateDeviceSelection();
+  engine?.focus();
+  displayResize();
+  (buttons.values().next().value ?? overview).focus();
+});
+function updateDeviceSelection(device?: typeof sample.devices[number]) {
   const pin = device ? placedPrefabs.get(device.id) : undefined;
   const dimensions = device && "equipment" in device ? device.equipment.dimensions : undefined;
   selection.textContent = device ? `已选：${device.label} · ${labels[device.state]}`
@@ -245,6 +262,10 @@ function selectDevice(device?: typeof sample.devices[number]) {
   for (const [id, button] of buttons) button.setAttribute("aria-pressed", String(id === device?.id));
   selected = device?.id;
   showPrefabRelocation(pin);
+  showPrefabRemoval(pin);
+}
+function selectDevice(device?: typeof sample.devices[number]) {
+  updateDeviceSelection(device);
   closeModel();
   displayResize();
 }
