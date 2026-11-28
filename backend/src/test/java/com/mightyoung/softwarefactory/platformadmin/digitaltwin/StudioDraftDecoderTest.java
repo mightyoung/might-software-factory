@@ -48,6 +48,14 @@ class StudioDraftDecoderTest {
         assertThrows(IllegalArgumentException.class, () -> StudioDraftDecoder.decode(new byte[] {(byte) 0xc3, 0x28}));
     }
 
+    @Test void acceptsOrdinaryFractionalPositionButRejectsOutsidePublicationDecimalSubset() {
+        var draft = decode(SOURCE.replace("0.0,1,2", "0.125,1,2"));
+        var canonical = new String(draft.canonicalBytes(), StandardCharsets.UTF_8);
+        assertTrue(canonical.contains("\"position\":[0.125,1,2]"));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(SOURCE.replace("0.0,1,2", "1e-25,1,2")));
+    }
+
     @Test void assignmentAndDigestUseTheSameServerValidatedGeometry() {
         var draft = decode(SOURCE);
         var tenant = java.util.UUID.randomUUID();
