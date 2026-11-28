@@ -1,4 +1,4 @@
-import { BoxGeometry, CylinderGeometry, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial, type BufferGeometry, type Vector3 } from "three";
+import { BoxGeometry, CylinderGeometry, Group, InstancedMesh, Mesh, MeshStandardMaterial, type BufferGeometry, type Vector3 } from "three";
 import { buildParametricEquipment } from "./ParametricEquipmentFactory.ts";
 import type { DeviceState, SceneDocument } from "../schema/scene.ts";
 
@@ -33,7 +33,6 @@ export function buildSceneObjects(document: SceneDocument, mode: SceneBuildMode 
     batches.set(key, batch);
   }
   const instanced: InstancedMesh[] = [];
-  const transform = new Matrix4();
   for (const batch of batches.values()) {
     if (batch.length < 2) continue;
     const { primitive, state } = batch[0];
@@ -41,13 +40,14 @@ export function buildSceneObjects(document: SceneDocument, mode: SceneBuildMode 
     for (const [index, device] of batch.entries()) {
       const [x, y, z] = device.position;
       const centre = y + device.size[1] / 2;
-      transform.makeScale(...device.size).setPosition(x, centre, z);
-      mesh.setMatrixAt(index, transform);
-      // Non-rendering per-device anchors preserve exact selection/focus coordinates.
-      const anchor = new Group();
+      // Detached mesh shares the batch's assets and exact local bounds.
+      // Only the InstancedMesh is rendered or owns an instance buffer.
+      const anchor = new Mesh(mesh.geometry, mesh.material);
       anchor.name = device.id;
       anchor.position.set(x, centre, z);
-      group.add(anchor);
+      anchor.scale.set(...device.size);
+      anchor.updateMatrix();
+      mesh.setMatrixAt(index, anchor.matrix);
       devices.set(device.id, anchor);
     }
     mesh.instanceMatrix.needsUpdate = true;
