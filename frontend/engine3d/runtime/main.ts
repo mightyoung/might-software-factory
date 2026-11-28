@@ -1,3 +1,4 @@
+import { mountMeshoptExperiment } from "./meshoptExperiment.ts";
 import { mountAssetVerification } from "./assetVerification.ts";
 import { mountPublication } from "./publication.ts";
 import { mountTourEditor } from "./tourEditor.ts";
@@ -77,7 +78,7 @@ const unitWarning = document.querySelector<HTMLParagraphElement>("#unit-warning"
 const resizeTool = document.querySelector<HTMLFieldSetElement>("#resize-tool")!;
 const resizeResult = document.querySelector<HTMLParagraphElement>("#resize-result")!;
 const resizeFace = document.querySelector<HTMLSelectElement>("#resize-face")!;
-let inspection: { name: string; metrics: StaticGlb["metrics"]; rendered: boolean; source: ArrayBuffer } | null = null;
+let inspection: { name: string; metrics: StaticGlb["metrics"]; rendered: boolean; source: ArrayBuffer | null } | null = null;
 const bank = new LocalAssetBank();
 const bankList = document.querySelector<HTMLUListElement>("#model-bank")!;
 const bankInfo = document.querySelector<HTMLParagraphElement>("#model-bank-info")!;
@@ -100,6 +101,7 @@ function renderBank() {
       const bytes = bank.read(asset.id);
       if (bytes) {
         readVersion++;
+        meshopt.cancel();
         error();
         showLocalModel(asset.name, bytes, asset.sourceUnit);
       }
@@ -120,7 +122,7 @@ function renderBank() {
 }
 saveModel.addEventListener("click", async () => {
   const current = inspection;
-  if (!current || saveModel.disabled) return;
+  if (!current?.source || saveModel.disabled) return;
   saveModel.disabled = true;
   try {
     const existing = new Set(bank.list().map((asset) => asset.id));
@@ -181,18 +183,22 @@ thumbnailButton.addEventListener("click", () => {
   };
   if (!engine?.requestPreviewThumbnail(thumbnailCanvas, finish)) finish(false);
 });
-function showLocalModel(name: string, source: ArrayBuffer, sourceUnit: SourceUnit = "m") {
+const meshopt = mountMeshoptExperiment((name, bytes) => showLocalModel(name, bytes, "m", true),
+  () => { readVersion++; }, () => closeModel());
+function showLocalModel(name: string, source: ArrayBuffer, sourceUnit: SourceUnit = "m", experimental = false) {
   const model = openStaticGlb(source);
   const rendered = engine?.showModel(model);
   if (!rendered) model.dispose();
+  if (!experimental) meshopt.reset();
   modelUnit.value = sourceUnit;
-  inspection = { name, metrics: model.metrics, rendered: Boolean(rendered), source };
+  modelUnit.disabled = experimental;
+  inspection = { name, metrics: model.metrics, rendered: Boolean(rendered), source: experimental ? null : source };
   resetThumbnail();
   showHierarchy(model.hierarchy);
   displayInspection();
   displayWallStatus();
   modelClose.hidden = false;
-  saveModel.hidden = false;
+  saveModel.hidden = experimental;
 }
 function displayInspection() {
   const unit: SourceUnit = modelUnit.value === "mm" ? "mm" : "m";
@@ -252,6 +258,8 @@ function error(message = "") {
 }
 function closeModel() {
   readVersion++;
+  meshopt.reset();
+  modelUnit.disabled = false;
   engine?.hideModel(selected);
   inspection = null;
   resetThumbnail();
@@ -268,6 +276,7 @@ modelInput.addEventListener("change", async () => {
   modelInput.value = "";
   if (!file) return;
   const mine = ++readVersion;
+  meshopt.cancel();
   error();
   if (!file.name.toLowerCase().endsWith(".glb") || file.size > MAX_GLB_BYTES) {
     error("请选择不超过 8 MiB 的 .glb 文件。");
@@ -399,7 +408,10 @@ const gizmo = mountResizeGizmo(document.querySelector("#resize-gizmo")!, canvas,
 updateGizmo = gizmo.update;
 cancelGizmo = gizmo.cancel;
 window.addEventListener("pagehide", (event) => {
-  if (!event.persisted) { readVersion++; engine?.dispose(); }
+  readVersion++;
+  if (inspection?.source === null) closeModel();
+  else meshopt.cancel();
+  if (!event.persisted) engine?.dispose();
 });
 
 const planEditor = mountFloorplanEditor((snapshot) => {
