@@ -50,9 +50,14 @@ test("placing successive versions renders new devices without upgrading existing
   await save.click();
   await panel.getByLabel("放置 X（米）").fill("2");
   await panel.getByLabel("放置 Z（米）").fill("-3");
+  await page.locator("#tour-device").selectOption("pump-01");
+  await page.locator("#tour-name").fill("已有巡检点");
+  await page.getByRole("button", { name: "添加机位" }).click();
   const before = await draws();
   await place.click();
   await expect.poll(draws).toBeGreaterThan(before);
+  await expect(page.locator('#tour-device option[value="prefab-instance-1"]')).toHaveCount(1);
+  await expect(page.locator("#tour-edit-list")).toContainText("已有巡检点");
   await expect(page.locator("#selection")).toContainText("conveyor-standard · v1 · 长 4 米");
   await expect(panel.locator("#prefab-placement-status")).toContainText("X 2、Z -3 米");
   await panel.getByLabel("组件长度（米）").fill("8");

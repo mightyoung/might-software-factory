@@ -1,3 +1,4 @@
+import { mountTourEditor } from "./tourEditor.ts";
 import { createPlayerSnapshot } from "../schema/playerSnapshot.ts";
 import { mountSyntheticVideo } from "./video.ts";
 import { MAX_STUDIO_BYTES, parseStudioSnapshot, serializeStudioSnapshot } from "../schema/studioSnapshot.ts";
@@ -242,6 +243,7 @@ mountPrefabPlacement((template, metres) => {
   if (engine && !engine.replaceScene(result.scene)) throw new Error("无法更新当前三维场景。");
   nextPrefabId++;
   sample = result.scene;
+  tourEditor.setScene(sample);
   placedPrefabs.set(result.device.id, result.placement);
   registerDeviceButton(result.device, result.placement);
   selectDevice(result.device);
@@ -301,6 +303,8 @@ const planEditor = mountFloorplanEditor((snapshot) => {
   displayWallStatus();
 });
 
+const tourEditor = mountTourEditor();
+tourEditor.setScene(sample);
 const importDraft = document.querySelector<HTMLInputElement>("#snapshot-import")!;
 const draftStatus = document.querySelector<HTMLParagraphElement>("#snapshot-status")!;
 const draftError = document.querySelector<HTMLParagraphElement>("#snapshot-error")!;
@@ -318,14 +322,14 @@ function downloadSnapshot(raw: string, filename: string) {
 }
 document.querySelector("#player-export")!.addEventListener("click", async () => {
   try {
-    downloadSnapshot(await createPlayerSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot())), "might-player-v1.json");
+    downloadSnapshot(await createPlayerSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot())), "might-player-v1.json");
     snapshotError();
     draftStatus.textContent = "离线放映文件已交给浏览器下载。";
   } catch (cause) { snapshotError(cause instanceof Error ? cause.message : "放映文件生成失败。"); }
 });
 document.querySelector("#snapshot-export")!.addEventListener("click", () => {
   try {
-    downloadSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot()), "might-scene-draft.json");
+    downloadSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot()), "might-scene-draft.json");
     snapshotError();
     draftStatus.textContent = "场景草稿已交给浏览器下载。";
   } catch (cause) {
@@ -353,6 +357,7 @@ importDraft.addEventListener("change", async () => {
     selectDevice();
     engine?.replaceScene(sample);
     planEditor.restore(next.floorplan);
+    tourEditor.setScene(sample, next.cameraTour ?? []);
     displayConveyorPreset();
     snapshotError();
     draftStatus.textContent = `已读取 ${sample.screenId}，共 ${sample.devices.length} 个设备。`;
