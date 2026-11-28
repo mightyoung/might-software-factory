@@ -44,3 +44,12 @@ test("bounded history ignores no-op and clears stale edits; new edit clears redo
   history.clear();
   assert.equal(history.canUndo(), false);
 });
+
+test("missing equipment cannot replay a prior transform onto an unrelated device", () => {
+  const history = createResizeHistory();
+  const initial = sample(4, 1), changed = sample(5, 1.5);
+  history.record(initial, changed, "scale");
+  assert.equal(history.step("undo", { ...changed, devices: [] }, () => assert.fail("must not commit")), null);
+  assert.equal(history.canUndo(), false);
+  assert.equal(history.canRedo(), false);
+});

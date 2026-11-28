@@ -27,7 +27,8 @@ export function createResizeHistory() {
     record(original: SceneDocument, updated: SceneDocument, id: string) {
       if (original.screenId !== updated.screenId) return;
       const before = transform(original, id), after = transform(updated, id);
-      if (!before || !after || equal(before, after)) return;
+      if (!before || !after || before.equipment.kind !== after.equipment.kind
+        || before.equipment.rotationYRad !== after.equipment.rotationYRad || equal(before, after)) return;
       redos.length = 0;
       undos.push(structuredClone({ screen: original.screenId, id, before, after }));
       if (undos.length > 20) undos.shift();

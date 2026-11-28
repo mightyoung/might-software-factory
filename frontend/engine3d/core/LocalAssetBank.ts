@@ -11,7 +11,8 @@ export type LocalAssetMetadata = {
   checkUnits: boolean;
   metrics: StaticGlb["metrics"];
 };
-const LIMIT = 32 * 1024 * 1024;
+export const MAX_LOCAL_ASSET_ENTRIES = 8;
+export const MAX_LOCAL_ASSET_BANK_BYTES = 32 * 1024 * 1024;
 
 export const validLocalAssetName = (name: string) => name === name.trim() &&
   name.toLowerCase().endsWith(".glb") && name.length <= 128 && !/[/:\\]|\p{Cc}/u.test(name);
@@ -26,8 +27,8 @@ export class LocalAssetBank {
   private entries = new Map<string, { asset: LocalAssetMetadata; bytes: ArrayBuffer }>();
   private used = 0;
   private readonly maxEntries: number;
-  constructor(maxEntries = 8) {
-    if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > 8) throw new RangeError("模型库容量不合法。");
+  constructor(maxEntries = MAX_LOCAL_ASSET_ENTRIES) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_LOCAL_ASSET_ENTRIES) throw new RangeError("模型库容量不合法。");
     this.maxEntries = maxEntries;
   }
 
@@ -40,7 +41,7 @@ export class LocalAssetBank {
     const id = await localAssetDigest(bytes);
     const prior = this.entries.get(id);
     if (prior) return structuredClone(prior.asset);
-    if (this.entries.size >= this.maxEntries || this.used + bytes.byteLength > LIMIT)
+    if (this.entries.size >= this.maxEntries || this.used + bytes.byteLength > MAX_LOCAL_ASSET_BANK_BYTES)
       throw new Error("当前会话模型库容量已满，请先移除一个模型。");
     const model = openStaticGlb(bytes);
     try {
