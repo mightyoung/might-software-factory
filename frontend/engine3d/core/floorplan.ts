@@ -1,8 +1,10 @@
 export type Point = readonly [number, number];
 export type GridStep = "0.1" | "0.5" | "1";
 export type FloorplanMode = "wall" | "zone";
+export const MAX_FLOORPLAN_ID = 10000;
 export type Wall = { id: number; start: Point; end: Point };
 export type Zone = { id: number; points: readonly Point[]; area: number };
+
 type CommittedShape = { kind: "wall"; value: Wall } | { kind: "zone"; value: Zone };
 
 const steps = { "0.1": 1, "0.5": 5, "1": 10 } as const; // decimetres
@@ -54,17 +56,15 @@ export class FloorplanDraft {
   private nextId = 1;
   private readonly committed: CommittedShape[] = [];
   private readonly undone: CommittedShape[] = [];
-  private get editingZone() { return this.mode === "zone" && this.vertices.length > 0; }
-  get canUndo() { return !this.editingZone && this.committed.length > 0; }
-  get canRedo() { return !this.editingZone && this.undone.length > 0; }
+  // A committed wall leaves a convenience continuation, not an unfinished edit.
+  private continuingWall = false;
+  get hasPendingGeometry() { return this.vertices.length > 0 && !this.continuingWall; }
+  get canUndo() { return !this.hasPendingGeometry && this.committed.length > 0; }
+  get canRedo() { return !this.hasPendingGeometry && this.undone.length > 0; }
   private record(shape: CommittedShape) {
     this.undone.length = 0;
     this.committed.push(structuredClone(shape));
     if (this.committed.length > 20) this.committed.shift();
-  }
-  private allocateId() {
-    if (this.nextId > 10_000) throw new Error("草稿图形编号已满。");
-    return this.nextId++;
   }
   undo() {
     if (!this.canUndo) return false;
@@ -89,16 +89,26 @@ export class FloorplanDraft {
   get points(): readonly Point[] { return this.vertices; }
   setMode(mode: FloorplanMode) { if (mode !== this.mode) { this.mode = mode; this.cancel(); } }
   setGrid(grid: GridStep) { this.grid = grid; }
-  cancel() { this.vertices = []; }
+  cancel() { this.vertices = []; this.continuingWall = false; }
   snapshot() {
     return { walls: structuredClone(this.walls), zones: structuredClone(this.zones.map(({ id, points }) => ({ id, points }))) };
   }
   restore(plan: { walls: Wall[]; zones: Zone[] }) {
     this.walls.splice(0, this.walls.length, ...structuredClone(plan.walls));
     this.zones.splice(0, this.zones.length, ...structuredClone(plan.zones));
-    this.nextId = 1 + Math.max(0, ...this.walls.map((shape) => shape.id), ...this.zones.map((shape) => shape.id));
+    this.nextId = Math.max(0, ...this.walls.map((shape) => shape.id), ...this.zones.map((shape) => shape.id)) % MAX_FLOORPLAN_ID + 1;
     this.committed.length = this.undone.length = 0;
     this.cancel();
+  }
+  private allocateId() {
+    const occupied = new Set([...this.walls, ...this.zones].map((shape) => shape.id));
+    // At most occupied.size consecutive IDs can be unavailable.
+    for (let i = 0; i <= occupied.size; i++) {
+      const id = this.nextId;
+      this.nextId = id % MAX_FLOORPLAN_ID + 1;
+      if (!occupied.has(id)) return id;
+    }
+    throw new Error("无法分配平面形状标识。");
   }
   preview(rawMetres: Point, ortho = false): Point {
     if (rawMetres.some((value) => !Number.isFinite(value) || Math.abs(value) > 10))
@@ -122,6 +132,7 @@ export class FloorplanDraft {
       this.walls.push(wall);
       this.record({ kind: "wall", value: wall });
       this.vertices = [point];
+      this.continuingWall = true;
     } else {
       if (this.vertices.length >= 60) throw new Error("每个区域最多 60 个顶点。");
       this.vertices.push(point);

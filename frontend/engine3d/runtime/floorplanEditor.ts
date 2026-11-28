@@ -41,7 +41,8 @@ export function mountFloorplanEditor(onWalls: (snapshot: FloorplanGeometrySnapsh
     redo.disabled = !draft.canRedo;
     close.disabled = draft.mode !== "zone" || draft.points.length < 3;
     const area = draft.mode === "zone" && draft.points.length >= 3 ? ` 当前草稿约 ${polygonArea(draft.points)} 平方米。` : "";
-    summary.textContent = `墙段 ${draft.walls.length} 条，区域 ${draft.zones.length} 个。 草稿 ${draft.points.length} 个点。${area}`;
+    const pending = draft.hasPendingGeometry ? " 请完成或清除当前草稿，再撤销或重做。" : "";
+    summary.textContent = `墙段 ${draft.walls.length} 条，区域 ${draft.zones.length} 个。 草稿 ${draft.points.length} 个点。${area}${pending}`;
     zones.replaceChildren(...draft.zones.map((zone) => {
       const item = document.createElement("li");
       item.textContent = `区域 ${zone.id}：${zone.area} 平方米`;

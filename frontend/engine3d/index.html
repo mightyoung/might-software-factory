@@ -41,35 +41,29 @@
         <fieldset id="resize-tool" hidden>
           <legend>保持对侧不动地调整尺寸</legend>
           <label for="resize-face">设备局部面</label>
-          <select id="resize-face">
+          <select id="resize-face" aria-describedby="resize-face-help">
             <option value="+X">+X · 长</option><option value="-X">−X · 长</option>
             <option value="+Z">+Z · 宽</option><option value="-Z">−Z · 宽</option>
             <option value="+Y">+Y · 高（底面固定）</option>
           </select>
+          <p id="resize-face-help">传送带和廊道可固定对侧调整长、宽；机械臂和螺旋传送机只支持固定底面调整高度。</p>
           <div><button id="resize-in" type="button">收进 0.5 米</button>
           <button id="resize-out" type="button">伸出 0.5 米</button></div>
           <p id="resize-result" role="status"></p>
           <p>也可拖动视口里的金色手柄。按 Esc 或中途取消不会改变尺寸。</p>
         </fieldset>
         <fieldset>
-          <legend>设备尺寸历史</legend>
-          <button id="resize-undo" type="button" disabled>撤销上次尺寸调整</button>
-          <button id="resize-redo" type="button" disabled>重做尺寸调整</button>
-          <p id="resize-history-status" role="status"></p>
-          <p>当前草稿最近 20 次；不包含平面、机位或组件操作。</p>
-        </fieldset>
-        <fieldset>
           <legend>本地 GLB 模型</legend>
           <label for="model-unit">模型源单位</label>
-          <select id="model-unit"><option value="m">米（GLB 默认）</option><option value="mm">毫米（明确导入）</option></select>
+          <select id="model-unit"><option value="m">米（GLB 默认）</option><option value="mm">毫米（手动选择）</option></select>
           <label for="local-model">选择 GLB 文件</label>
           <input id="local-model" type="file" accept=".glb,model/gltf-binary" aria-describedby="model-hint">
-          <p id="model-hint">上限 8 MiB，当前最多支持 4 个无纹理静态网格。文件不会上传。</p>
+          <p id="model-hint">上限 8 MiB，当前最多支持 4 个无纹理静态网格。文件不会上传。每次成功打开新文件先按米解释；如需毫米，请手动选择。</p>
           <p id="model-result" role="status"></p>
           <details id="model-hierarchy" hidden>
             <summary>查看 GLB 节点树</summary>
-            <p>本地源节点关系；视口仍以合并网格渲染。</p>
-            <ul id="model-nodes" aria-label="源节点"></ul>
+            <p>显示本地文件中的节点关系；视口仍以合并网格渲染。</p>
+            <ul id="model-nodes" aria-label="源节点" style="overflow-wrap:anywhere"></ul>
           </details>
           <button id="model-thumbnail-button" type="button" hidden>生成本地缩略图</button>
           <p id="model-thumbnail-status" role="status"></p>
@@ -79,17 +73,9 @@
           <button id="close-model" type="button" hidden>返回合成场景</button>
           <button id="save-model" type="button" hidden>加入会话模型库</button>
         </fieldset>
-        <details>
-          <summary>实验：本地 Meshopt 预览</summary>
-          <p>仅支持单个无索引静态网格的坐标，按米解释。不保存、不上传、不加入模型库。</p>
-          <label for="meshopt-file">选择实验 Meshopt GLB</label>
-          <input id="meshopt-file" type="file" accept=".glb,model/gltf-binary">
-          <button id="meshopt-close" type="button" hidden>关闭实验预览</button>
-          <p id="meshopt-status" role="status"></p>
-        </details>
         <section aria-labelledby="model-bank-label">
           <h2 id="model-bank-label">会话模型库</h2>
-          <p>最多 8 个，共 32 MiB。仅保存在此页面内存，刷新即清除。</p>
+          <p>最多 8 个，共 32 MiB。仅保存在此页面内存，刷新即清除。源单位由使用者选择；SHA-256 仅用于识别文件字节，不证明来源或授权。</p>
           <p id="model-bank-info" role="status" tabindex="-1">模型库为空。</p>
           <button id="export-asset-metadata" type="button" hidden>导出本地模型清单</button>
           <ul id="model-bank"></ul>
@@ -270,7 +256,7 @@
         <button type="submit" id="reference-place" disabled>放置临时参考</button>
         <button type="button" id="reference-remove" disabled>移除临时参考</button>
       </form>
-      <p id="reference-placement-status" role="status">当前场景没有临时参考。仅一件；导入草稿或关闭页面清除，不写入导出结果。</p>
+      <p id="reference-placement-status" role="status">当前场景没有临时参考。仅一件；成功导入草稿或离开页面后清除，不写入导出结果。显示尺寸按声明源单位换算，仅供视觉参考，不用于实测或安装。</p>
     </section>
   </main>
   <script type="module" src="/runtime/main.ts"></script>
