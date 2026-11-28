@@ -37,18 +37,26 @@ test("rejects duplicate IDs, invalid coordinates or over-capacity placement with
 });
 
 test("relocation keeps the exact device ID, version, geometry and tour reference while replacing only floor coordinates", () => {
-  const v1 = createPrefabBank().save(definition(4));
+  const bank = createPrefabBank();
+  const source = definition(4);
+  const v1 = bank.save({ ...source, equipment: { ...source.equipment, rotationYRad: Math.PI / 2 } });
   const first = placePrefab(scene, v1, "prefab-1", [2, -3]);
+  bank.save(definition(8));
   const next = relocatePrefab(first.scene, first.placement, [-10, 10]);
   assert.deepEqual(next.scene.devices, [{ ...first.device, position: [-10, 0, 10] }]);
-  assert.deepEqual(next.placement, { ...first.placement, metres: [-10, 10] });
+  assert.deepEqual(next.placement, { prefabId: "standard", version: 1, deviceId: "prefab-1", metres: [-10, 10] });
+  assert.ok("equipment" in next.device);
+  assert.equal(next.device.equipment.rotationYRad, Math.PI / 2);
   assert.deepEqual(first.placement.metres, [2, -3]);
   assert.deepEqual(first.scene.devices[0].position, [2, 0, -3]);
   assert.ok(Object.isFrozen(next.placement) && Object.isFrozen(next.placement.metres));
   const stop = { deviceId: first.device.id, label: "输送带机位", dwellSeconds: 3 };
-  const reloaded = parseStudioSnapshot(serializeStudioSnapshot(next.scene, { walls: [], zones: [] }, [stop]));
+  const beforeFailure = JSON.stringify(first);
+  const reloaded = parseStudioSnapshot(serializeStudioSnapshot(next.scene, { walls: [], zones: [] }, [stop], ["zones"]));
   assert.deepEqual(reloaded.cameraTour, [stop]);
+  assert.deepEqual(reloaded.hudWidgets, ["zones"]);
   assert.deepEqual(reloaded.scene.devices[0].position, [-10, 0, 10]);
   for (const x of [Infinity, NaN, 11]) assert.throws(() => relocatePrefab(first.scene, first.placement, [x, 0]), /坐标/);
   assert.throws(() => relocatePrefab(scene, first.placement, [0, 0]), /实例/);
+  assert.equal(JSON.stringify(first), beforeFailure);
 });
