@@ -48,7 +48,7 @@ export function mountAssetVerification(
       verified = { metadata: found, bytes };
       placeButton.disabled = false;
       const unit = found.sourceUnit === "mm" ? "毫米" : "米";
-      result.textContent = `核验通过：${found.name}，源单位 ${unit}，${found.metrics.triangles} 个三角面；SHA-256 与清单一致。`;
+      result.textContent = `所选文件核验通过：${found.name}，声明源单位 ${unit}，${found.metrics.triangles} 个三角面；SHA-256 与匹配条目一致，不代表验证其他条目、实际比例、来源或授权。`;
     } catch (failure) {
       if (mine === revision) result.textContent = "核验未通过：" + (failure instanceof Error ? failure.message : "无法读取本地文件。");
     }
@@ -58,7 +58,8 @@ export function mountAssetVerification(
     if (!verified) return;
     try {
       place(verified.metadata, verified.bytes, [x.valueAsNumber, z.valueAsNumber]);
-      placementStatus.textContent = `已放置临时参考：${verified.metadata.name}，不会随场景导出。`;
+      const sizes = verified.metadata.dimensionsMetres.map((value) => Number(value.toFixed(6))).join(" × ");
+      placementStatus.textContent = `已放置临时参考：${verified.metadata.name}，按声明源单位换算的显示尺寸 ${sizes} 米。仅供视觉参考，不用于实测或安装，不随场景导出。`;
       remove.disabled = false;
     } catch (failure) {
       placementStatus.textContent = failure instanceof Error ? failure.message : "无法放置参考模型。";
@@ -70,6 +71,11 @@ export function mountAssetVerification(
     placementStatus.textContent = "当前场景没有临时参考。";
   }
   remove.addEventListener("click", clear);
-  window.addEventListener("pagehide", () => { revision++; });
-  return { clear };
+  function resetScene() {
+    reset();
+    manifest.value = model.value = "";
+    clear();
+  }
+  window.addEventListener("pagehide", resetScene);
+  return { resetScene };
 }
