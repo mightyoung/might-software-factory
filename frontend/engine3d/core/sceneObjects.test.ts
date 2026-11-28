@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { InstancedMesh, Matrix4, Vector3 } from "three";
+import { Box3, InstancedMesh, Matrix4, PerspectiveCamera, Vector3 } from "three";
+import { fitDeviceCamera } from "./cameraFocus.ts";
 import { buildSceneObjects } from "./sceneObjects.ts";
 
 test("builds actual Three meshes, updates by stable ID and frees shared resources once", () => {
@@ -60,4 +61,37 @@ test("read-only Player batches compatible local groups and preserves target anch
   assert.equal(batchDisposals, 1);
   assert.equal(player.devices.size, 0);
   studio.dispose();
+});
+
+for (const primitive of ["box", "cylinder"] as const) test(`Player batched ${primitive} targets fit exactly like their Studio devices`, () => {
+  const devices = [500, 501].map((x, i) => ({
+    id: `far-${i}`, label: "远端合成设备", primitive, size: [2 + i, 4, 6] as [number, number, number],
+    state: "normal" as const, position: [x, -2, 8] as [number, number, number],
+  }));
+  const document = { schemaVersion: 1 as const, screenId: "synthetic", devices };
+  const player = buildSceneObjects(document, "player-readonly");
+  const studio = buildSceneObjects(document);
+  try {
+    const reference = studio.devices.get("far-1")!;
+    const target = player.devices.get("far-1")!;
+    const batch = player.group.children.find((object) => object instanceof InstancedMesh)!;
+    assert.ok(batch.isInstancedMesh);
+    const expected = new Box3().setFromObject(reference);
+    assert.ok(!expected.isEmpty());
+    assert.ok(new Box3().setFromObject(target).equals(expected), "batched target must have the same nonempty bounds");
+    assert.equal(target.parent, null);
+    assert.equal(player.group.children.length, 1);
+    for (const aspect of [4, 0.2]) {
+      const a = new PerspectiveCamera(48, aspect, 0.1, 3000);
+      const b = new PerspectiveCamera(48, aspect, 0.1, 3000);
+      fitDeviceCamera(a, reference);
+      fitDeviceCamera(b, target);
+      assert.ok(a.position.equals(b.position));
+      assert.ok(a.quaternion.equals(b.quaternion));
+      assert.equal(a.far, b.far);
+    }
+  } finally {
+    player.dispose();
+    studio.dispose();
+  }
 });
