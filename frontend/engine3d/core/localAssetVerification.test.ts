@@ -33,3 +33,18 @@ test("rejects changed binary, metadata mismatches, unknown fields and oversized 
   await assert.rejects(verify(({ assets }) => { Object.assign(assets[0], { url: "https://example.test/asset" }); }), /契约/);
   await assert.rejects(verifyLocalAssetReference(" ".repeat(MAX_MANIFEST_BYTES + 1), bytes), /16 KiB/);
 });
+
+test("accepts metadata exported for a two-position indexed mesh admitted by static intake", async () => {
+  const bytes = syntheticGlb((doc, bin) => {
+    Object.assign(doc.accessors[0], { count: 2, max: [2, 2, 0] });
+    doc.bufferViews[0].byteLength = 24;
+    doc.accessors[1].count = 3;
+    doc.bufferViews[1].byteLength = 6;
+    bin.setFloat32(16, 2, true);
+    [0, 1, 0].forEach((value, index) => bin.setUint16(48 + index * 2, value, true));
+  });
+  const bank = new LocalAssetBank();
+  const item = await bank.register("indexed-segment.glb", bytes, "mm");
+  assert.equal(item.metrics.vertices, 2);
+  assert.deepEqual(await verifyLocalAssetReference(JSON.stringify(bank.manifest()), bytes), item);
+});

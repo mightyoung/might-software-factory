@@ -4,12 +4,15 @@ import { z } from "zod";
 export const MAX_GLB_BYTES = 8 * 1024 * 1024;
 const integer = z.number().int().min(0).max(MAX_GLB_BYTES);
 const MAX_MESHES = 4;
-const MAX_VERTICES = 100_000;
-const MAX_TRIANGLE_INDICES = 450_000;
+export const MIN_GLB_BYTES = 28;
+export const MAX_GLB_COORDINATE = 10_000;
+export const MAX_VERTICES = 100_000;
+export const MAX_TRIANGLES = 150_000;
+const MAX_TRIANGLE_INDICES = MAX_TRIANGLES * 3;
 const accessorIndex = z.number().int().min(0).max(MAX_MESHES * 3 - 1);
 const meshIndex = z.number().int().min(0).max(MAX_MESHES - 1);
 const name = z.string().max(160).optional();
-const coordinate = z.number().finite().min(-10000).max(10000);
+const coordinate = z.number().finite().min(-MAX_GLB_COORDINATE).max(MAX_GLB_COORDINATE);
 const vec3 = z.tuple([coordinate, coordinate, coordinate]);
 const unit = z.number().min(0).max(1);
 const nodeIndex = z.number().int().min(0).max(15);
@@ -85,7 +88,7 @@ function meshTransforms(doc: GlbDocument): Matrix4[] {
       local.compose(new Vector3(...(node.translation ?? [0, 0, 0])), rotation.normalize(), new Vector3(...scale));
     }
     const world = parent.clone().multiply(local);
-    if (world.elements.some((v) => !Number.isFinite(v) || Math.abs(v) > 10000) || world.determinant() < 1e-9)
+    if (world.elements.some((v) => !Number.isFinite(v) || Math.abs(v) > MAX_GLB_COORDINATE) || world.determinant() < 1e-9)
       return reject("组合变换超出范围。");
     if (node.mesh !== undefined) {
       if (!doc.meshes[node.mesh] || transforms[node.mesh]) return reject("需要互不重复的有效网格引用。");
@@ -102,7 +105,7 @@ function meshTransforms(doc: GlbDocument): Matrix4[] {
 }
 
 export function openStaticGlb(data: ArrayBuffer): StaticGlb {
-  if (data.byteLength < 28 || data.byteLength > MAX_GLB_BYTES) reject("文件大小不在预览范围内。");
+  if (data.byteLength < MIN_GLB_BYTES || data.byteLength > MAX_GLB_BYTES) reject("文件大小不在预览范围内。");
   const f = new DataView(data);
   const uint = (offset: number) => f.getUint32(offset, true);
   const jsonBytes = uint(12);
@@ -174,7 +177,7 @@ export function openStaticGlb(data: ArrayBuffer): StaticGlb {
   const mins = [Infinity, Infinity, Infinity], maxs = [-Infinity, -Infinity, -Infinity];
   const position = new Vector3();
   const normal = new Vector3();
-  const validPosition = (value: number) => Number.isFinite(value) && Math.abs(value) <= 10000;
+  const validPosition = (value: number) => Number.isFinite(value) && Math.abs(value) <= MAX_GLB_COORDINATE;
   const viewOwners = new Map<number, number>();
   let vertexOffset = 0, indexOffset = 0;
   for (const [mesh, primitive] of primitives.entries()) {
