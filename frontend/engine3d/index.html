@@ -60,6 +60,11 @@
           <input id="local-model" type="file" accept=".glb,model/gltf-binary" aria-describedby="model-hint">
           <p id="model-hint">上限 8 MiB，当前最多支持 4 个无纹理静态网格。文件不会上传。每次成功打开新文件先按米解释；如需毫米，请手动选择。</p>
           <p id="model-result" role="status"></p>
+          <details id="model-hierarchy" hidden>
+            <summary>查看 GLB 节点树</summary>
+            <p>显示本地文件中的节点关系；视口仍以合并网格渲染。</p>
+            <ul id="model-nodes" aria-label="源节点" style="overflow-wrap:anywhere"></ul>
+          </details>
           <p id="unit-warning" role="status" hidden></p>
           <p id="model-error" role="alert" hidden></p>
           <button id="close-model" type="button" hidden>返回合成场景</button>

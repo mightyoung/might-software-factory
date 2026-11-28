@@ -75,3 +75,19 @@ test("flattens small branching and multi-root scenes, rebasing mixed indices and
     model.dispose();
   }
 });
+
+test("projects a frozen source hierarchy with benign names and per-mesh counts", () => {
+  const model = openStaticGlb(multiMeshGlb(false, { root: "  工作组 ", secondMesh: "设备部件" }));
+  assert.deepEqual(model.hierarchy, [{ index: 0, name: "工作组", children: [
+    { index: 1, mesh: { index: 0, vertices: 3, triangles: 1 }, children: [] },
+    { index: 2, mesh: { index: 1, name: "设备部件", vertices: 3, triangles: 1 }, children: [] },
+  ] }]);
+  const [root] = model.hierarchy;
+  assert.ok(Object.isFrozen(model.hierarchy) && Object.isFrozen(root) && Object.isFrozen(root.children));
+  assert.ok(Object.isFrozen(root.children[1].mesh));
+  model.dispose();
+  assert.equal(root.children.length, 2);
+  const separate = openStaticGlb(multiMeshGlb(true));
+  assert.deepEqual(separate.hierarchy.map(({ index }) => index), [0, 1]);
+  separate.dispose();
+});

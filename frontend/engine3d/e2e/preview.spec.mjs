@@ -457,10 +457,34 @@ test("local multi-mesh preview draws and reports combined dimensions without net
   const draws = () => page.evaluate(() => window.multiMeshDraws);
   const before = await draws();
   await page.getByLabel("选择 GLB 文件").setInputFiles({
-    name: "two-meshes.glb", mimeType: "model/gltf-binary", buffer: Buffer.from(multiMeshGlb()),
+    name: "two-meshes.glb", mimeType: "model/gltf-binary", buffer: Buffer.from(multiMeshGlb(false, { root: "工作组 <A>", secondMesh: "设备部件" })),
   });
   await expect(page.getByText("two-meshes.glb：2 个三角面，6 个顶点，5 × 2 × 3 米。")).toBeVisible();
   await expect.poll(draws).toBeGreaterThan(before);
+  const details = page.locator("#model-hierarchy");
+  await details.locator("summary").click();
+  const root = details.locator("#model-nodes > li");
+  await expect(root).toContainText("工作组 <A>");
+  await expect(root.locator("a")).toHaveCount(0);
+  await expect(root.locator("li")).toHaveText([
+    "节点 #1 / 网格 #0（3 顶点，1 面）", "节点 #2 / 网格 #1 · 设备部件（3 顶点，1 面）",
+  ]);
+  await page.getByLabel("模型源单位").selectOption("mm");
+  await page.getByLabel("选择 GLB 文件").setInputFiles({
+    name: "wrong-format.txt", mimeType: "application/octet-stream", buffer: Buffer.from(multiMeshGlb()),
+  });
+  await expect(page.locator("#model-error")).toBeVisible();
+  await expect(page.getByLabel("模型源单位")).toHaveValue("mm");
+  await expect(root.locator("li")).toHaveCount(2);
+  await page.getByRole("button", { name: "加入会话模型库" }).click();
+  await expect(page.locator("#model-bank-info")).toContainText("模型库共 1 个");
+  await page.getByRole("button", { name: "返回合成场景" }).click();
+  await expect(details).toBeHidden();
+  await expect(root).toHaveCount(0);
+  await page.getByRole("button", { name: "预览 two-meshes.glb", exact: true }).click();
+  await expect(page.getByLabel("模型源单位")).toHaveValue("mm");
+  await details.locator("summary").click();
+  await expect(root.locator("li")).toHaveCount(2);
   expect(network).toEqual([]);
 });
 

@@ -59,7 +59,7 @@ function encodeGlb(json: unknown, bin: ArrayBuffer): ArrayBuffer {
   return data;
 }
 
-export function multiMeshGlb(asSeparateRoots = false): ArrayBuffer {
+export function multiMeshGlb(asSeparateRoots = false, names: { root?: string; secondMesh?: string } = {}): ArrayBuffer {
   const bin = new ArrayBuffer(116);
   new Float32Array(bin, 0, 9).set([0, 0, 0, 1, 0, 0, 0, 2, 0]);
   new Uint16Array(bin, 36, 3).set([0, 1, 2]);
@@ -68,9 +68,9 @@ export function multiMeshGlb(asSeparateRoots = false): ArrayBuffer {
   const meshNodes = [{ mesh: 0 }, { mesh: 1, translation: [4, 0, 0] }];
   return encodeGlb({
     asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: asSeparateRoots ? [0, 1] : [0] }],
-    nodes: asSeparateRoots ? meshNodes : [{ children: [1, 2] }, ...meshNodes],
+    nodes: asSeparateRoots ? meshNodes : [{ children: [1, 2], ...(names.root ? { name: names.root } : {}) }, ...meshNodes],
     meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 3 }, indices: 1 }] },
-      { primitives: [{ attributes: { POSITION: 2 } }] }],
+      { ...(names.secondMesh ? { name: names.secondMesh } : {}), primitives: [{ attributes: { POSITION: 2 } }] }],
     buffers: [{ byteLength: bin.byteLength }],
     bufferViews: [
       { buffer: 0, byteLength: 36 }, { buffer: 0, byteOffset: 36, byteLength: 6 },
