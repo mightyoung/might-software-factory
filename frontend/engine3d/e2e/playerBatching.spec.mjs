@@ -11,6 +11,7 @@ const file = (count, far = false) => {
   })));
   const draft = JSON.stringify({
     snapshotVersion: 1, scene: { schemaVersion: 1, screenId: "batch-test", devices }, floorplan: { walls: [], zones: [] },
+    ...(far ? { cameraTour: [{ deviceId: "far-1", label: "远端巡检", dwellSeconds: 15 }] } : {}),
   });
   return {
     name: "synthetic-batch.json", mimeType: "application/json",
@@ -22,20 +23,29 @@ const file = (count, far = false) => {
 test("Player batches identical immutable devices, still focuses, and frees the batch on replacement", async ({ page }) => {
   await page.addInitScript(() => {
     window.instanceCounts = [];
-    window.deletedBuffers = 0;
+    const instanceBuffers = new Set();
+    window.deletedInstanceBuffers = 0;
     const proto = WebGL2RenderingContext.prototype;
     const draw = proto.drawElementsInstanced;
     proto.drawElementsInstanced = function (...args) {
       window.instanceCounts.push(args[4]);
+      const program = this.getParameter(this.CURRENT_PROGRAM);
+      const location = this.getAttribLocation(program, "instanceMatrix");
+      if (location >= 0) {
+        const buffer = this.getVertexAttrib(location, this.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+        if (buffer) instanceBuffers.add(buffer);
+      }
       return draw.apply(this, args);
     };
     const remove = proto.deleteBuffer;
     proto.deleteBuffer = function (...args) {
-      window.deletedBuffers++;
+      if (instanceBuffers.delete(args[0])) window.deletedInstanceBuffers++;
       return remove.apply(this, args);
     };
   });
+  const requests = [];
   await page.goto("/player.html");
+  page.on("request", (request) => requests.push(request.url()));
   const chooser = page.getByLabel("载入放映文件");
   await chooser.setInputFiles(file(20, true));
   await expect(page.getByRole("status").filter({ hasText: "22 个设备" })).toBeVisible();
@@ -50,9 +60,20 @@ test("Player batches identical immutable devices, still focuses, and frees the b
   await expect.poll(async () => (await calls()).length).toBeGreaterThan(before);
   await page.getByRole("button", { name: "远端方块 1 · 正常" }).click();
   await expect.poll(calls).toContain(2);
-  const removedBefore = await page.evaluate(() => window.deletedBuffers);
+  await expect(page.getByRole("button", { name: "远端方块 1 · 正常" })).toHaveAttribute("aria-pressed", "true");
+  const beforeReturn = (await calls()).length;
+  await last.click();
+  await expect(last).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(async () => (await calls()).slice(beforeReturn)).toContain(20);
+  const beforeTour = (await calls()).length;
+  await page.getByRole("button", { name: "开始设备巡检" }).click();
+  await expect(page.getByText("正在放映机位：远端巡检。")).toBeVisible();
+  await expect.poll(async () => (await calls()).slice(beforeTour)).toContain(2);
+  await page.getByRole("button", { name: "暂停巡检" }).click();
+  const removedBefore = await page.evaluate(() => window.deletedInstanceBuffers);
   await chooser.setInputFiles(file(1));
   await expect(page.getByRole("status").filter({ hasText: "1 个设备" })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => window.deletedBuffers)).toBeGreaterThan(removedBefore);
+  await expect.poll(() => page.evaluate(() => window.deletedInstanceBuffers)).toBe(removedBefore + 2);
   await expect(last).toHaveCount(0);
+  expect(requests).toEqual([]);
 });
