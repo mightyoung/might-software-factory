@@ -349,24 +349,53 @@ test("viewport resize handle commits on release and Escape cancels without resiz
   await page.getByRole("button", { name: "传送带 04 · 正常" }).click();
   const size = page.getByRole("group", { name: "保持对侧不动地调整尺寸" }).getByRole("status");
   await expect(size).toHaveText("长 4 · 宽 1 · 高 0.9 米。");
+  const undo = page.getByRole("button", { name: "撤销上次尺寸调整" });
+  const redo = page.getByRole("button", { name: "重做尺寸调整" });
+  const conveyor = async () => {
+    const pending = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出场景草稿" }).click();
+    const chunks = [];
+    for await (const value of await (await pending).createReadStream()) chunks.push(value);
+    return JSON.parse(Buffer.concat(chunks).toString()).scene.devices.find(({ id }) => id === "conveyor-04");
+  };
+  const original = await conveyor();
   const handle = page.locator('#resize-gizmo [data-face="+X"]');
-  const drag = async (cancel) => {
+  const beginDrag = async () => {
     await expect(handle).toBeVisible();
+    await handle.scrollIntoViewIfNeeded();
     const axis = (await handle.getAttribute("data-axis")).split(",").map(Number);
     const box = await handle.boundingBox();
     const x = box.x + box.width / 2, y = box.y + box.height / 2;
     await page.mouse.move(x, y);
     await page.mouse.down();
     await page.mouse.move(x + axis[0] * 0.5, y + axis[1] * 0.5, { steps: 4 });
+  };
+  const drag = async (cancel) => {
+    await beginDrag();
     await expect(size).toHaveText("长 4 · 宽 1 · 高 0.9 米。");
     if (cancel) await page.keyboard.press("Escape");
     await page.mouse.up();
   };
   await drag(true);
   await expect(size).toHaveText("长 4 · 宽 1 · 高 0.9 米。");
+  await expect(undo).toBeDisabled();
   await drag(false);
   await expect.poll(async () => Number((await size.textContent()).match(/长 ([\d.]+)/)?.[1])).toBeGreaterThan(4.3);
   await expect(size).toContainText("宽 1 · 高 0.9 米");
+  const moved = await conveyor();
+  expect(moved.position[0]).toBeGreaterThan(original.position[0]);
+  await undo.focus();
+  await beginDrag();
+  await page.keyboard.press("Enter");
+  await page.mouse.up();
+  await expect(size).toHaveText("长 4 · 宽 1 · 高 0.9 米。");
+  expect(await conveyor()).toEqual(original);
+  await redo.click();
+  expect(await conveyor()).toEqual(moved);
+  await undo.click();
+  await page.getByRole("button", { name: "伸出 0.5 米" }).click();
+  await expect(size).toHaveText("长 4.5 · 宽 1 · 高 0.9 米。");
+  await expect(redo).toBeDisabled();
   await expect(page.getByRole("button", { name: "传送带 04 · 正常" })).toHaveAttribute("aria-pressed", "true");
 });
 
@@ -677,6 +706,35 @@ test("Studio preserves a custom conveyor length until a different preset is chos
     expected.scene.devices[0].equipment.dimensions.length = preset;
     expect(await exported()).toEqual(expected);
   }
+});
+
+test("resize history survives rejected imports and clears on accepted scene replacement", async ({ page }) => {
+  const { draft, exported } = await importPresetDraft(page, "CONVEYOR");
+  const history = page.getByRole("group", { name: "设备尺寸历史" });
+  const undo = history.getByRole("button", { name: "撤销上次尺寸调整" });
+  const redo = history.getByRole("button", { name: "重做尺寸调整" });
+  const length = page.getByLabel("长度（米）", { exact: true });
+  const panel = page.getByRole("region", { name: "场景草稿文件" });
+  const load = (value) => panel.getByLabel("读取场景草稿").setInputFiles({
+    name: "draft.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(value)),
+  });
+  await length.selectOption("8");
+  await expect(undo).toBeEnabled();
+  await undo.click();
+  await expect(length.locator("option:checked")).toHaveText(/6.*自定义/);
+  expect(await exported()).toEqual(draft);
+  await expect(redo).toBeEnabled();
+  await load({ ...draft, snapshotVersion: 99 });
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(redo).toBeEnabled();
+  await redo.click();
+  await expect(length).toHaveValue("8");
+  await expect(undo).toBeEnabled();
+  await load({ ...draft, scene: { ...draft.scene, screenId: "fresh-draft" } });
+  await expect(panel.getByRole("status")).toContainText("已读取 fresh-draft");
+  await expect(length).toHaveValue("6");
+  await expect(undo).toBeDisabled();
+  await expect(redo).toBeDisabled();
 });
 
 test("captures the validated preview as one bounded local thumbnail and clears it on replacement", async ({ page }) => {

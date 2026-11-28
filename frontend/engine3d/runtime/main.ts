@@ -1,4 +1,5 @@
 import { mountMeshoptExperiment } from "./meshoptExperiment.ts";
+import { createResizeHistory } from "../core/resizeHistory.ts";
 import { mountAssetVerification } from "./assetVerification.ts";
 import { mountPublication } from "./publication.ts";
 import { mountTourEditor } from "./tourEditor.ts";
@@ -229,6 +230,40 @@ function displayResize() {
   const { length, width, height } = item.equipment.dimensions;
   resizeResult.textContent = `长 ${length} · 宽 ${width} · 高 ${height} 米。`;
 }
+const resizeHistory = createResizeHistory();
+const undoResize = document.querySelector<HTMLButtonElement>("#resize-undo")!;
+const redoResize = document.querySelector<HTMLButtonElement>("#resize-redo")!;
+const historyStatus = document.getElementById("resize-history-status")!;
+function syncResizeHistory(message = "") {
+  undoResize.disabled = !resizeHistory.canUndo();
+  redoResize.disabled = !resizeHistory.canRedo();
+  historyStatus.textContent = message;
+}
+function commitScene(next: typeof sample) {
+  cancelGizmo();
+  if (engine && !engine.replaceScene(next)) return false;
+  sample = next;
+  return true;
+}
+function recordResize(next: typeof sample, id: string) {
+  const prior = sample;
+  if (!commitScene(next)) return false;
+  resizeHistory.record(prior, next, id);
+  syncResizeHistory();
+  return true;
+}
+function applyResizeHistory(direction: "undo" | "redo") {
+  const result = resizeHistory.step(direction, sample, commitScene);
+  if (!result) { syncResizeHistory("无法应用该尺寸历史。"); return; }
+  selectDevice(sample.devices.find((device) => device.id === result.id));
+  displayConveyorPreset();
+  syncResizeHistory(direction === "undo" ? "已撤销尺寸调整。" : "已重做尺寸调整。");
+  const [current, opposite] = direction === "undo" ? [undoResize, redoResize] : [redoResize, undoResize];
+  if (current.disabled) opposite.focus();
+}
+undoResize.addEventListener("click", () => applyResizeHistory("undo"));
+redoResize.addEventListener("click", () => applyResizeHistory("redo"));
+
 function adjustSelected(delta: number, face = resizeFace.value as ResizeFace) {
   const item = selectedParametric();
   if (!item || !("equipment" in item)) return;
@@ -242,10 +277,8 @@ function adjustSelected(delta: number, face = resizeFace.value as ResizeFace) {
         equipment: { ...item.equipment, dimensions: change.dimensions } } : device),
   });
   if (!updated.success) { resizeResult.textContent = "尺寸调整会超出场景范围。"; return; }
-  sample = updated.data;
+  if (!recordResize(updated.data, item.id)) { resizeResult.textContent = "无法更新当前三维场景。"; return; }
   closeModel();
-  cancelGizmo();
-  engine?.replaceScene(sample);
   engine?.focus(item.id);
   if (isPresetConveyor(item)) displayConveyorPreset();
   displayResize();
@@ -295,6 +328,7 @@ const showPrefabRelocation = mountPrefabRelocation((metres) => {
   const pin = selected ? placedPrefabs.get(selected) : undefined;
   if (!pin) throw new Error("请选择本页放置的组件实例。");
   const moved = relocatePrefab(sample, pin, metres);
+  cancelGizmo();
   if (engine && !engine.replaceScene(moved.scene)) throw new Error("无法更新当前三维场景。");
   sample = moved.scene;
   placedPrefabs.set(pin.deviceId, moved.placement);
@@ -306,6 +340,7 @@ const showPrefabRemoval = mountPrefabRemoval((pin) => {
   const tour = tourEditor.snapshot();
   const next = removePrefab(sample, pin, tour);
   // Scene replacement disposes the old scene resources only on success.
+  cancelGizmo();
   if (engine && !engine.replaceScene(next)) throw new Error("无法更新当前三维场景。");
   sample = next;
   placedPrefabs.delete(pin.deviceId);
@@ -388,14 +423,13 @@ lengthSelect.addEventListener("change", () => {
   const conveyor = sample.devices.find(isPresetConveyor);
   const length = Number(lengthSelect.value);
   if (!conveyor || (length !== 4 && length !== 8) || length === conveyor.equipment.dimensions.length) return;
-  sample = SceneDocumentSchema.parse({
+  const next = SceneDocumentSchema.parse({
     ...sample,
     devices: sample.devices.map((device) => device === conveyor
       ? { ...conveyor, equipment: { ...conveyor.equipment, dimensions: { ...conveyor.equipment.dimensions, length } } }
       : device),
   });
-  cancelGizmo();
-  engine?.replaceScene(sample);
+  if (!recordResize(next, conveyor.id)) { displayConveyorPreset(); syncResizeHistory("无法更新当前三维场景。"); return; }
   displayConveyorPreset();
   displayResize();
 });
@@ -473,14 +507,15 @@ importDraft.addEventListener("change", async () => {
     if (mine !== snapshotRevision) return;
     const next = parseStudioSnapshot(raw);
     // Validate all shapes before mutating either visible editor.
+    if (!commitScene(next.scene)) throw new Error("无法更新当前三维场景。");
+    resizeHistory.clear();
+    syncResizeHistory();
     visualReference.resetScene();
-    sample = next.scene;
     // Scene files contain device values, not session-local prefab pins.
     placedPrefabs.clear();
     nextPrefabId = 1;
     renderDevices();
     selectDevice();
-    engine?.replaceScene(sample);
     planEditor.restore(next.floorplan);
     tourEditor.setScene(sample, next.cameraTour ?? []);
     restoreHud(next.hudWidgets ?? hudKeys);
