@@ -1,3 +1,4 @@
+import { mountPublication } from "./publication.ts";
 import { mountTourEditor } from "./tourEditor.ts";
 import { createPlayerSnapshot } from "../schema/playerSnapshot.ts";
 import { mountSyntheticVideo } from "./video.ts";
@@ -376,3 +377,6 @@ importDraft.addEventListener("change", async () => {
 });
 
 mountSyntheticVideo();
+
+mountPublication(() => ({ screenId: sample.screenId,
+  raw: () => serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud()) }), downloadSnapshot);
