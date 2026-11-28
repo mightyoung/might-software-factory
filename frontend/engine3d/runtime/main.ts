@@ -44,9 +44,13 @@ const messages: Record<RenderStatus, string> = {
   unavailable: "此设备无法使用 WebGL 2。请使用二维设备列表。",
 };
 let updateGizmo = () => {};
+let renderStatus: RenderStatus = "unavailable";
+let onThumbnailStatus = () => {};
 let cancelGizmo = () => {};
 const engine = mountEngine(canvas, sample, (state) => {
+  renderStatus = state;
   status.textContent = messages[state];
+  onThumbnailStatus();
   overview.disabled = state !== "ready";
   // Do not remove a temporarily lost canvas while the browser is restoring it.
   canvas.hidden = state === "unavailable";
@@ -150,12 +154,40 @@ function showHierarchy(roots: readonly StaticGlbNode[] = []) {
   hierarchy.hidden = !roots.length;
   hierarchy.open = false;
 }
+const thumbnailCanvas = document.querySelector<HTMLCanvasElement>("#model-thumbnail")!;
+const thumbnailButton = document.querySelector<HTMLButtonElement>("#model-thumbnail-button")!;
+const thumbnailMessage = document.getElementById("model-thumbnail-status")!;
+function resetThumbnail() {
+  engine?.cancelPreviewThumbnail();
+  thumbnailCanvas.hidden = true;
+  thumbnailCanvas.getContext("2d")?.clearRect(0, 0, thumbnailCanvas.width, thumbnailCanvas.height);
+  thumbnailButton.hidden = !inspection?.rendered;
+  thumbnailButton.disabled = renderStatus !== "ready";
+  thumbnailMessage.textContent = inspection?.rendered && renderStatus === "lost"
+    ? "三维视口中断，恢复后可重新生成缩略图。" : "";
+}
+onThumbnailStatus = resetThumbnail;
+thumbnailButton.addEventListener("click", () => {
+  const selected = inspection;
+  if (!selected?.rendered || thumbnailButton.disabled) return;
+  resetThumbnail();
+  thumbnailButton.disabled = true;
+  thumbnailMessage.textContent = "正在生成缩略图…";
+  const finish = (captured: boolean) => {
+    if (inspection !== selected) return;
+    thumbnailButton.disabled = renderStatus !== "ready";
+    thumbnailCanvas.hidden = !captured;
+    thumbnailMessage.textContent = captured ? "已生成 128 × 96 像素的临时缩略图。" : "当前无法生成缩略图。";
+  };
+  if (!engine?.requestPreviewThumbnail(thumbnailCanvas, finish)) finish(false);
+});
 function showLocalModel(name: string, source: ArrayBuffer, sourceUnit: SourceUnit = "m") {
   const model = openStaticGlb(source);
   const rendered = engine?.showModel(model);
   if (!rendered) model.dispose();
   modelUnit.value = sourceUnit;
   inspection = { name, metrics: model.metrics, rendered: Boolean(rendered), source };
+  resetThumbnail();
   showHierarchy(model.hierarchy);
   displayInspection();
   displayWallStatus();
@@ -172,7 +204,7 @@ function displayInspection() {
   unitWarning.textContent = report.checkUnits ? "最大边超过 500 米。请核对源单位，系统不会自动换算。" : "";
   unitWarning.hidden = !report.checkUnits;
 }
-modelUnit.addEventListener("change", displayInspection);
+modelUnit.addEventListener("change", () => { resetThumbnail(); displayInspection(); });
 type Device = SceneDocument["devices"][number];
 const isPresetConveyor = (device: Device): device is Extract<Device, { equipment: ParametricEquipment }> =>
   device.id === "conveyor-04" && "equipment" in device && device.equipment.kind === "CONVEYOR";
@@ -222,6 +254,7 @@ function closeModel() {
   readVersion++;
   engine?.hideModel(selected);
   inspection = null;
+  resetThumbnail();
   showHierarchy();
   displayInspection();
   displayWallStatus();
@@ -458,7 +491,8 @@ const visualReference = mountAssetVerification((asset, bytes, point) => {
   let owned = false;
   try {
     owned = engine?.placeVisualReference(candidate, asset.sourceUnit, point) ?? false;
+    if (owned) resetThumbnail();
     if (!owned) throw new Error("三维视口不可用，无法放置参考。");
     closeModel();
   } finally { if (!owned) candidate.dispose(); }
-}, () => engine?.removeVisualReference());
+}, () => { engine?.removeVisualReference(); resetThumbnail(); });
