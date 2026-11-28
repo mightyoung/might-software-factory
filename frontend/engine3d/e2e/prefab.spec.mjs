@@ -57,7 +57,7 @@ test("placing successive versions renders new devices without upgrading existing
   const before = await draws();
   await place.click();
   await expect.poll(draws).toBeGreaterThan(before);
-  await expect(page.locator('#tour-device option[value="prefab-instance-1"]')).toHaveCount(1);
+  await expect(page.locator('#tour-device option[value="prefab-instance-1"]')).toHaveText("标准输送带");
   await expect(page.locator("#tour-edit-list")).toContainText("已有巡检点");
   await expect(page.locator("#selection")).toContainText("conveyor-standard · v1 · 长 4 米");
   await expect(panel.locator("#prefab-placement-status")).toContainText("X 2、Z -3 米");

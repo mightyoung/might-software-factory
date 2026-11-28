@@ -476,6 +476,20 @@ test("local multi-mesh preview draws and reports combined dimensions without net
   await expect(page.locator("#model-error")).toBeVisible();
   await expect(page.getByLabel("模型源单位")).toHaveValue("mm");
   await expect(root.locator("li")).toHaveCount(2);
+  const modelResult = page.locator("#model-result");
+  const previousResult = await modelResult.innerText();
+  await page.getByLabel("选择 GLB 文件").setInputFiles({
+    name: "invalid-graph.glb", mimeType: "model/gltf-binary",
+    buffer: Buffer.from(multiMeshGlb(false, {}, (doc) => { doc.nodes[0].children = [1, 1, 2]; })),
+  });
+  await expect(page.locator("#model-error")).toHaveText("GLB：场景层级含缺失节点、循环或多重父节点。");
+  await expect(modelResult).toBeVisible();
+  await expect(modelResult).toHaveText(previousResult);
+  await expect(page.getByLabel("模型源单位")).toHaveValue("mm");
+  await expect(root).toContainText("工作组 <A>");
+  await expect(root.locator("li")).toHaveText([
+    "节点 #1 / 网格 #0（3 顶点，1 面）", "节点 #2 / 网格 #1 · 设备部件（3 顶点，1 面）",
+  ]);
   await page.getByRole("button", { name: "加入会话模型库" }).click();
   await expect(page.locator("#model-bank-info")).toContainText("模型库共 1 个");
   await page.getByRole("button", { name: "返回合成场景" }).click();
