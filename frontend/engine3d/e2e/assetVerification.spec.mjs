@@ -21,7 +21,7 @@ test("offline verifier checks downloaded manifest, rejects replaced model and le
   const model = verify.getByLabel("核验模型");
   await model.setInputFiles({ name: "renamed.glb", mimeType: "model/gltf-binary", buffer: bytes });
   await verify.getByRole("button", { name: "核验本地文件" }).click();
-  await expect(verify.getByRole("status")).toContainText("核验通过：source.glb，源单位 毫米");
+  await expect(verify.getByRole("status")).toContainText("所选文件核验通过：source.glb，声明源单位 毫米");
   await model.setInputFiles({ name: "source.glb", mimeType: "model/gltf-binary",
     buffer: Buffer.from(syntheticGlb((doc) => { doc.asset.generator = "changed"; })) });
   await expect(verify.getByRole("status")).not.toContainText("核验通过");

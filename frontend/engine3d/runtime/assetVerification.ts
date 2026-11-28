@@ -29,7 +29,7 @@ form.addEventListener("submit", async (event) => {
     const found = await verifyLocalAssetReference(raw, bytes);
     if (mine !== revision) return;
     const unit = found.sourceUnit === "mm" ? "毫米" : "米";
-    result.textContent = `核验通过：${found.name}，源单位 ${unit}，${found.metrics.triangles} 个三角面；SHA-256 与清单一致。`;
+    result.textContent = `所选文件核验通过：${found.name}，声明源单位 ${unit}，${found.metrics.triangles} 个三角面；SHA-256 与匹配条目一致，不代表验证其他条目、实际比例、来源或授权。`;
   } catch (failure) {
     if (mine === revision) result.textContent = "核验未通过：" + (failure instanceof Error ? failure.message : "无法读取本地文件。");
   }
