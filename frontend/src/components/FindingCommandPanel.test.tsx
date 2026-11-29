@@ -59,7 +59,13 @@ describe("流程命令面板", () => {
     fireEvent.change(grade, { target: { value: "INVALID" } });
     fireEvent.click(screen.getByRole("button", { name: "确认安全确认" }));
     expect(screen.getByText("请选择隐患等级")).toBeInTheDocument();
+    expect(grade).toHaveAttribute("aria-invalid", "true");
     expect(run).not.toHaveBeenCalled();
+    fireEvent.change(grade, { target: { value: "GENERAL" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认安全确认" }));
+    await waitFor(() => expect(run).toHaveBeenCalledExactlyOnceWith(
+      "f1", 4, { kind: "confirmSafety", reason: "确认现场情况", grade: "GENERAL" }, expect.anything(),
+    ));
   });
 
   it("必填意见为空或只有空白时拦截，不发请求", async () => {
