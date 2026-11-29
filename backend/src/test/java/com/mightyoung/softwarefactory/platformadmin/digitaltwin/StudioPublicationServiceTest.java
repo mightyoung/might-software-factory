@@ -1,7 +1,9 @@
 package com.mightyoung.softwarefactory.platformadmin.digitaltwin;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -28,6 +30,25 @@ class StudioPublicationServiceTest {
         assertEquals(0, fixture.calls);
         assertThrows(IllegalArgumentException.class, () -> service.publish(PUBLISHER, TARGET, 0, null));
         assertEquals(0, fixture.calls);
+    }
+
+    @Test void mismatchedDraftScreenIsRejectedBeforeOpeningATransaction() {
+        var fixture = new Fixture();
+        var service = new StudioPublicationService(fixture);
+        byte[] otherScreen = new String(VALID, StandardCharsets.UTF_8)
+                .replace("\"screenId\":\"floor\"", "\"screenId\":\"other-floor\"").getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class, () -> service.publish(PUBLISHER, TARGET, 0, otherScreen));
+        assertEquals(0, fixture.calls);
+        assertTrue(fixture.trace.isEmpty());
+    }
+
+    @Test void publishedDigestIdentifiesStoredCanonicalBytesRatherThanRawInput() throws Exception {
+        var fixture = new Fixture();
+        var decision = new StudioPublicationService(fixture).publish(PUBLISHER, TARGET, 0, VALID);
+        var sha256 = MessageDigest.getInstance("SHA-256");
+        var hex = HexFormat.of();
+        assertEquals(decision.canonicalSha256(), hex.formatHex(sha256.digest(fixture.saved.canonicalBytes())));
+        assertNotEquals(decision.canonicalSha256(), hex.formatHex(sha256.digest(VALID)));
     }
 
     @Test void onlyMatchingCurrentVersionsCanReturnTheExistingVersionAndAuditCommitsOnce() {
