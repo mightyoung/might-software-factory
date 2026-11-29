@@ -1,8 +1,12 @@
 import { randomUuid } from "../../domain/randomUuid";
 import { Button } from "@astryxdesign/core/Button";
-import { useRef, useState, type PointerEvent } from "react";
+import { lazy, Suspense, useRef, useState, type PointerEvent } from "react";
 import type { LedgerConfiguration } from "./model";
 import "./ledger-workflow.css";
+
+const LedgerNodeProperties = lazy(() => import("./LedgerNodeProperties").catch(() => ({
+  default: () => <p role="alert">未能加载节点配置，请刷新后重试。</p>,
+})));
 
 type Workflow = NonNullable<LedgerConfiguration["workflow"]>;
 type Node = Workflow["nodes"][number];
@@ -19,10 +23,12 @@ export function defaultWorkflow(): Workflow {
 
 export function LedgerWorkflowEditor({
   workflow,
+  fields = [],
   disabled,
   onChange,
 }: {
   workflow: Workflow;
+  fields?: LedgerConfiguration["fields"];
   disabled: boolean;
   onChange?: (workflow: Workflow) => void;
 }) {
@@ -143,6 +149,12 @@ export function LedgerWorkflowEditor({
   return (
     <section aria-label="流程设计" className="workflow-editor">
       <h2>流程设计</h2>
+      <label>
+        业务状态（每行一个）
+        <textarea disabled={disabled} value={workflow.states?.join("\n") ?? ""} onChange={event =>
+          onChange?.({ ...workflow, states: event.target.value ? event.target.value.split("\n") : undefined })
+        } />
+      </label>
       <div className="workflow-canvas" ref={canvas} aria-label="流程画布">
         <svg
           viewBox="0 0 1000 1000"
@@ -238,6 +250,9 @@ export function LedgerWorkflowEditor({
               onChange={(event) => update({ label: event.target.value })}
             />
           </label>
+          <Suspense fallback={<p role="status">正在载入节点配置…</p>}>
+            <LedgerNodeProperties node={selected} fields={fields} states={workflow.states ?? []} onChange={update} />
+          </Suspense>
           <div className="workflow-coordinates">
             {(["x", "y"] as const).map((axis) => (
               <label key={axis}>
@@ -264,7 +279,7 @@ export function LedgerWorkflowEditor({
           onClick={() => {
             if (!disabled) {
               cancelDrag();
-              onChange?.(defaultWorkflow());
+              onChange?.({ ...workflow, ...defaultWorkflow() });
               setSelectedId("start");
             }
           }}

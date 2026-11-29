@@ -28,6 +28,17 @@ export interface LedgerConfigAdapter {
     expectedPublishedVersion: number | null,
   ): Promise<ConfigurationSnapshot>;
 }
+// The UI retains pasted text while editing. Publish names a saved version;
+// only saves carry a definition. Leave nonblank values to server validation.
+function definitionForSave(definition: LedgerConfiguration): LedgerConfiguration {
+  const workflow = definition.workflow;
+  if (!workflow) return definition;
+  return { ...definition, workflow: { ...workflow, nodes: workflow.nodes.map(node => {
+    const approval = node.approval;
+    if (!approval || approval.source === "field" || approval.source === "departmentManager") return node;
+    return { ...node, approval: { ...approval, targets: approval.targets.filter(target => target.trim()) } };
+  }) } };
+}
 const base = "/api/v1/admin/ledger-configurations";
 export function createHttpLedgerConfig(
   client: HttpClient,
@@ -49,7 +60,7 @@ export function createHttpLedgerConfig(
     },
     save: (key, definition, expectedVersion, requestId) =>
       client.post(`${path(key)}/versions`, {
-        body: { definition, expectedVersion, requestId },
+        body: { definition: definitionForSave(definition), expectedVersion, requestId },
       }),
     restore: (key, sourceVersion, expectedVersion, requestId) =>
       client.post(`${path(key)}/restore`, {

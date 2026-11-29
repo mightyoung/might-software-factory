@@ -520,6 +520,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
           {!draft.workflow && <p>尚未保存流程，画布显示的是默认示意。编辑后才会保存流程。</p>}
           <LedgerWorkflowEditor
             key={workflowEpoch}
+            fields={draft.fields}
             workflow={draft.workflow ?? defaultWorkflow()}
             disabled={!active || !canManage || locked || loading}
             onChange={(workflow) => setDraft((current) => ({ ...current, workflow }))}

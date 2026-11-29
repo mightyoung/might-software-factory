@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
@@ -10,13 +13,18 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
   });
   const editorRequests: string[] = [];
+  const permissionEditorRequests: string[] = [];
   const comparisonRequests: string[] = [];
+  const scriptRequests = new Set<string>();
   const permissionReads: string[] = [];
   const configurationReads: string[] = [];
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
-    if (request.resourceType() === "script" && /\/(?:ledgerConfig|platform)\/[^/]*ConfigPage\.|\/assets\/LedgerConfigPage-[^/]+\.js$/.test(path))
+    if (request.resourceType() === "script") scriptRequests.add(path);
+    if (request.resourceType() === "script" && /\/ledgerConfig\/LedgerConfigPage\.tsx$|\/assets\/LedgerConfigPage-[^/]+\.js$/.test(path))
       editorRequests.push(request.url());
+    if (request.resourceType() === "script" && /\/platform\/PermissionConfigPage\.tsx$|\/assets\/PermissionConfigPage-[^/]+\.js$/.test(path))
+      permissionEditorRequests.push(path);
     if (request.resourceType() === "script" && /\/ledgerConfig\/LedgerConfigComparison\.tsx$|\/assets\/LedgerConfigComparison-[^/]+\.js$/.test(path))
       comparisonRequests.push(path);
     if (request.method() === "GET" && /^\/api\/v1\/admin\/(roles|permissions)$/.test(path))
@@ -93,6 +101,7 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   let directoryFailure = 0;
   const receipts = new Map<string, { body: unknown; snapshot: Snapshot }>();
   const histories = new Map<string, Snapshot[]>([["purchase", versions]]);
+  const approvalTargets = ["00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000001"];
   const saveAttempts: { key: string; expectedVersion: number }[] = [];
   await page.route("**/api/v1/admin/ledger-configurations**", async (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -122,6 +131,10 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     if (path.endsWith("/publish")) {
       expect(body.expectedPublishedVersion).toBe(current[0]?.publishedVersion ?? null);
       const published = body.version;
+      if (key === "ordered_purchase") {
+        expect(current.find(({ version }) => version === published)?.definition.workflow?.nodes
+          .find(({ kind }) => kind === "step")?.approval?.targets).toEqual(approvalTargets);
+      }
       current.forEach((entry) => { entry.publishedVersion = published; });
       await route.fulfill({
         json: { ...current[0], publishedVersion: published },
@@ -169,17 +182,20 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   await page.getByRole("button", { name: "登录" }).click();
   await expect(page.locator(".ledger-row").first()).toBeVisible();
   expect(editorRequests).toEqual([]);
+  expect(permissionEditorRequests).toEqual([]);
   expect(permissionReads).toEqual([]);
   expect(configurationReads).toEqual([]);
   const settingsPath = new URL(page.url()).pathname.replace("safety/findings", "platform");
   await page.goto(settingsPath + "/permissions");
   await expect(page.getByText("暂无角色。")).toBeVisible();
-  expect(editorRequests.length).toBeGreaterThan(0);
+  expect(permissionEditorRequests.length).toBeGreaterThan(0);
+  expect(editorRequests).toEqual([]);
   expect(permissionReads).toHaveLength(2);
   expect(configurationReads).toEqual([]);
 
   await page.goto(settingsPath + "/ledger-configurations");
   await page.getByLabel("台账标识").fill("purchase");
+  expect(editorRequests.length).toBeGreaterThan(0);
   expect(configurationReads).toEqual(["/api/v1/admin/ledger-configurations"]);
   expect(permissionReads).toHaveLength(2);
   await page.getByLabel("台账名称").fill("采购申请");
@@ -197,6 +213,37 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   ).toBeVisible();
   expect(versions[0].definition.workflow).toBeUndefined();
   const canvas = page.getByRole("region", { name: "流程设计", exact: true }).first();
+  scriptRequests.clear();
+  await page.reload();
+  await page.getByRole("navigation", { name: "已配置台账" }).getByRole("button", { name: /采购申请/ }).click();
+  await expect(page.getByRole("list", { name: "列表字段" })).toBeVisible();
+  await expect(page.getByRole("table", { name: "列表预览" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "比较版本 1", exact: true })).toBeVisible();
+  await expect(canvas.getByLabel("节点名称")).toHaveValue("登记");
+  // The default selected node's policies load without another click.
+  await expect(canvas.getByLabel("审批人来源")).toBeVisible();
+  expect([...scriptRequests].some(path => /LedgerConfigComparison|PermissionConfigPage/.test(path))).toBe(false);
+  if (process.env.E2E_PREVIEW) {
+    const manifest = JSON.parse(readFileSync("dist/.vite/manifest.json", "utf8"));
+    const initial = new Set<string>();
+    function visit(key: string) {
+      const { file, imports = [] } = manifest[key];
+      if (!initial.has("/" + file)) {
+        initial.add("/" + file);
+        imports.forEach(visit);
+      }
+    }
+    visit("index.html");
+    const scripts = [...scriptRequests].filter(path => path.startsWith("/assets/") && !initial.has(path));
+    expect(scripts.some(path => path.includes("LedgerConfigPage-"))).toBe(true);
+    expect(scripts.some(path => path.includes("LedgerNodeProperties-"))).toBe(true);
+    const size = (paths: string[]) => paths.reduce((sum, path) =>
+      sum + gzipSync(readFileSync(join("dist", path))).length, 0);
+    const coldBytes = size(scripts);
+    console.log(`Configuration gzip with default node policies: ${coldBytes} B`);
+    expect(coldBytes).toBeLessThanOrEqual(10240);
+  }
+
   await canvas.getByRole("button", { name: "插入办理节点" }).focus();
   await page.keyboard.press("Enter");
   await canvas.getByLabel("节点名称").fill("审批");
@@ -214,6 +261,14 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   const dragY = Number(await canvas.getByLabel("节点纵坐标").inputValue());
   expect(dragY).toBeGreaterThan(500);
   expect(saveAttempts).toHaveLength(1);
+  await canvas.getByLabel("业务状态（每行一个）").fill("待审批\n已审批");
+  await canvas.getByLabel("提交后的状态").selectOption("待审批");
+  await canvas.getByLabel("通过后的状态").selectOption("已审批");
+  await canvas.getByLabel("数量的规则").selectOption("readonly");
+  await canvas.getByLabel("审批人来源").selectOption("members");
+  await canvas.getByLabel("多人办理方式").selectOption("all");
+  await canvas.getByLabel("审批目标（每行一个，按顺序）").fill(approvalTargets[1]);
+  await canvas.getByLabel("待分派责任人成员标识").fill(approvalTargets[0]);
   await page.getByLabel("台账名称").fill("采购申请新版");
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(
@@ -222,7 +277,11 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   const workflow = versions[0].definition.workflow!;
   const approval = workflow.nodes.find(({ label }) => label === "审批")!;
   expect(approval.id).toMatch(/^step_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/);
-  expect(approval).toMatchObject({ kind: "step", x: 525, y: dragY });
+  expect(workflow.states).toEqual(["待审批", "已审批"]);
+  expect(approval).toMatchObject({ kind: "step", x: 525, y: dragY,
+    transitions: { submit: "待审批", approve: "已审批" }, fieldRules: { quantity: "readonly" },
+    approval: { source: "members", mode: "all", targets: [approvalTargets[1]], fallbackMember: approvalTargets[0] },
+  });
   expect(workflow.edges).toEqual([{ from: "start", to: approval.id }, { from: approval.id, to: "end" }]);
   const compare = page.getByRole("button", { name: "比较版本 1", exact: true });
   expect(comparisonRequests).toEqual([]);
@@ -241,6 +300,8 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   await page.keyboard.press("ArrowLeft");
   await expect(readOnly.getByLabel("节点横坐标")).toBeDisabled();
   await expect(readOnly.getByLabel("节点横坐标")).toHaveValue("525");
+  await expect(readOnly.getByLabel("审批人来源")).toBeDisabled();
+  await expect(readOnly.getByLabel("审批人来源")).toHaveValue("members");
   expect(saveAttempts).toHaveLength(2);
   await page.getByRole("button", { name: "恢复版本 1为新草稿" }).click();
   await expect(
@@ -496,6 +557,12 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     await canvas.getByRole("button", { name: "流程节点 完成" }).click();
     await x.fill("820");
     await expect(canvas.getByLabel("办理路径")).toHaveText("登记 → 办理 → 完成");
+    await canvas.getByRole("button", { name: "流程节点 办理" }).click();
+    await canvas.getByLabel("审批人来源").selectOption("members");
+    const targets = canvas.getByLabel("审批目标（每行一个，按顺序）");
+    const pasted = approvalTargets.join("\n") + "\n \t\n";
+    await targets.fill(pasted);
+    await expect(targets).toHaveValue(pasted);
     expect(histories.has("ordered_purchase")).toBe(false);
     await page.getByRole("button", { name: "保存草稿" }).click();
     await expect(page.getByRole("status").filter({ hasText: "已保存草稿版本 1" })).toBeVisible();
@@ -509,6 +576,7 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     const savedPath = structuredClone(histories.get("ordered_purchase")![0].definition.workflow);
     expect(savedPath?.nodes.map(({ x }) => x)).toEqual([180, 500, 820]);
     expect(savedPath?.edges).toHaveLength(2);
+    expect(savedPath?.nodes.find(({ kind }) => kind === "step")?.approval?.targets).toEqual(approvalTargets);
     await page.getByRole("button", { name: "发布当前版本" }).click();
     await expect(page.getByRole("status").filter({ hasText: "已发布版本 1" })).toBeVisible();
     await page.reload();

@@ -747,3 +747,55 @@ it("sends a stable save identifier and current published pointer through the sha
     { body: { version: 2, expectedVersion: 2, expectedPublishedVersion: 1 } },
   );
 });
+
+it("removes only blank approval target lines from a save without changing the draft", async () => {
+  const client = { get: vi.fn(), post: vi.fn().mockResolvedValue(first), put: vi.fn() };
+  const uuid = "00000000-0000-4000-8000-000000000001";
+  const targets = [uuid, " ", uuid, " not-a-uuid ", "\t", ""];
+  const definition: ConfigurationSnapshot["definition"] = {
+    ...first.definition,
+    workflow: {
+      nodes: [{ id: "step", label: "审核", kind: "step", x: 500, y: 500,
+        approval: { source: "members", mode: "all", targets } }],
+      edges: [],
+    },
+  };
+  await createHttpLedgerConfig(client).save("purchase", definition, 1, "request-1");
+  expect(client.post.mock.calls[0][1].body.definition.workflow.nodes[0].approval.targets)
+    .toEqual([uuid, uuid, " not-a-uuid "]);
+  expect(targets).toEqual([uuid, " ", uuid, " not-a-uuid ", "\t", ""]);
+});
+
+it.each(["rename", "remove"])("lets a maintainer clear a node rule after field %s and publish", async (action) => {
+  const api = adapter();
+  const withSpareField: ConfigurationSnapshot = {
+    ...first,
+    definition: {
+      ...first.definition,
+      fields: [...first.definition.fields, { key: "item", label: "物品", type: "text", required: true }],
+      listFields: ["quantity", "item"],
+      queryFields: ["item"],
+    },
+  };
+  vi.mocked(api.versions).mockResolvedValue([withSpareField]);
+  vi.mocked(api.save).mockImplementation(async (key, definition) => ({ ...first, key, definition, version: 2 }));
+  render(<LedgerConfigPage adapter={api} canManage canPublish onUnauthenticated={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+  fireEvent.change(await screen.findByLabelText("数量的规则"), { target: { value: "readonly" } });
+  if (action === "rename") {
+    fireEvent.change(within(screen.getByRole("group", { name: "字段 1" })).getByLabelText("字段标识"), { target: { value: "count" } });
+  } else {
+    fireEvent.click(screen.getByRole("button", { name: "移除字段 1" }));
+  }
+  fireEvent.click(screen.getByRole("button", { name: "移除失效规则 quantity" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+  await waitFor(() => expect(api.save).toHaveBeenCalledTimes(1));
+  const sent = vi.mocked(api.save).mock.calls[0][1];
+  expect(sent.workflow?.nodes[0].fieldRules).toEqual({});
+  expect(sent.fields.map(({ key }) => key)).toEqual(action === "rename" ? ["count", "item"] : ["item"]);
+  expect(sent.listFields).toContain("item");
+  expect(sent.queryFields).toEqual(["item"]);
+  await waitFor(() => expect(screen.getByRole("button", { name: "发布当前版本" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "发布当前版本" }));
+  await waitFor(() => expect(api.publish).toHaveBeenCalledWith("purchase", 2, null));
+});

@@ -1,4 +1,2 @@
-// One deferred settings chunk, matching the ledger/permission bundle budget.
-// Importing these components is inert; each route still mounts only its own page.
+// The two settings pages are independently authorized and loaded by their own routes.
 export { default as LedgerConfigPage } from "../ledgerConfig/LedgerConfigPage";
-export { PermissionConfigRoute } from "./PermissionConfigPage";

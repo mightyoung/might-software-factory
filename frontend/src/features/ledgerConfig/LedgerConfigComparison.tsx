@@ -59,7 +59,7 @@ function ConfigurationPreview({
       {definition.workflow ? (
         <details>
           <summary>查看流程图</summary>
-          <WorkflowEditor workflow={definition.workflow} disabled />
+          <WorkflowEditor workflow={definition.workflow} fields={definition.fields} disabled />
         </details>
       ) : <p>此版本未保存流程。</p>}
     </div>

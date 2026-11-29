@@ -123,7 +123,7 @@ const ROUTES: readonly RouteDef[] = [
     application: "platform",
     permission: "platform.permission.read",
     page: { kind: "permissions", title: "权限配置" },
-    component: lazyRouteComponent(() => import("./features/platform/LedgerConfigPage"), "PermissionConfigRoute"),
+    component: lazyRouteComponent(() => import("./features/platform/PermissionConfigPage"), "PermissionConfigRoute"),
   },
 ];
 
