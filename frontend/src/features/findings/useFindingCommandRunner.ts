@@ -8,14 +8,13 @@ import {
 } from "../../adapters/findingCommands";
 import { newIdempotencyKey } from "../../adapters/findingSubmit";
 import { findingStateLabels, type FindingRecord } from "../../domain/finding";
-import { codePointLength, hasVisibleCharacter } from "../../domain/findingDraft";
 
 import {
   ACTIONS,
   EMPTY_DISPATCH,
   REFRESH_ON,
-  REASON_MAX,
   reviewActions,
+  validateCommandInput,
   validateDispatchInput,
   type ActionDef,
   type DispatchErrors,
@@ -36,7 +35,7 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   const unavailable = finding.state === "SAFETY_DISPATCH_PENDING" ? (canSearchCandidates ? [] : [{ label: "分派整改", reason: "当前连接没有派单候选查询能力。" }]) : [];
   const [activeId, setActiveId] = useState<string | null>(null);
   const [reason, setReason] = useState("");
-  const [grade, setGrade] = useState<"" | "GENERAL" | "MAJOR">("");
+  const [grade, setGrade] = useState("");
   const [errors, setErrors] = useState<{ reason?: string; grade?: string }>({});
   const [dispatch, setDispatch] = useState<DispatchValues>(EMPTY_DISPATCH);
   const [dispatchErrors, setDispatchErrors] = useState<DispatchErrors>({});
@@ -121,20 +120,15 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!active || pending || refreshing || version === undefined || !canSubmit) return;
-    const found: typeof errors = {};
-    if (active.reason && !uncertain) {
-      if ((active.cycleText ? reason.length : codePointLength(reason)) > REASON_MAX) found.reason = `不能超过 ${REASON_MAX} 个字`;
-      else if (active.cycleText && /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(reason)) found.reason = "请检查文字内容";
-      else if (active.reason === "required" && !hasVisibleCharacter(reason)) found.reason = "请填写意见";
-    }
-    if (!uncertain && active.grade && !grade) found.grade = "请选择隐患等级";
+    const selectedGrade = grade === "GENERAL" || grade === "MAJOR" ? grade : null;
+    const found = uncertain ? {} : validateCommandInput(active, reason, selectedGrade);
     const dispatchFound = active.dispatch && !uncertain ? validateDispatchInput(dispatch) : {};
     setErrors(found);
     setDispatchErrors(dispatchFound);
     setFailure(null);
     if (Object.keys(found).length > 0 || Object.keys(dispatchFound).length > 0) return;
 
-    const command = uncertain ? attempt.current!.command : active.build({ reason: active.cycleText ? reason : reason.trim(), grade: grade || "GENERAL", dispatch });
+    const command = uncertain ? attempt.current!.command : active.build({ reason: active.cycleText ? reason : reason.trim(), grade: selectedGrade ?? "GENERAL", dispatch });
     const commandVersion = uncertain ? attempt.current!.version : version;
     const payload = JSON.stringify([finding.id, commandVersion, command]);
     if (attempt.current?.payload !== payload) attempt.current = { payload, key: newIdempotencyKey(), command, version: commandVersion };
