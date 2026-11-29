@@ -21,7 +21,7 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
     if (request.resourceType() === "script") scriptRequests.add(path);
-    if (request.resourceType() === "script" && /\/(?:ledgerConfig|platform)\/[^/]*ConfigPage\.|\/assets\/LedgerConfigPage-[^/]+\.js$/.test(path))
+    if (request.resourceType() === "script" && /\/ledgerConfig\/LedgerConfigPage\.tsx$|\/assets\/LedgerConfigPage-[^/]+\.js$/.test(path))
       editorRequests.push(request.url());
     if (request.resourceType() === "script" && /\/platform\/PermissionConfigPage\.tsx$|\/assets\/PermissionConfigPage-[^/]+\.js$/.test(path))
       permissionEditorRequests.push(path);
