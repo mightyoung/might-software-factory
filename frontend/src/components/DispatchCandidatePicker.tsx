@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import {
   FindingCommandError,
   type DispatchCandidate,
@@ -37,17 +37,25 @@ interface Options {
   findingVersion: number | undefined;
   adapter: FindingCommandAdapter;
   onStale: () => void;
+  onClear: () => void;
   onUnauthenticated?: () => void;
 }
 
 /** 按显示名前缀搜索候选：输入防抖，新请求取消旧请求，分页追加。 */
-function useDispatchCandidates({ findingId, findingVersion, adapter, onStale, onUnauthenticated }: Options, prefix: string) {
+function useDispatchCandidates({ findingId, findingVersion, adapter, onStale, onUnauthenticated, onClear }: Options, prefix: string) {
   const [state, setState] = useState<CandidateState>(INITIAL);
   const controller = useRef<AbortController | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const callbacks = useRef({ onStale, onUnauthenticated, onClear });
+  useLayoutEffect(() => { callbacks.current = { onStale, onUnauthenticated, onClear }; });
 
   function receive(page: DispatchCandidatePage, append: boolean) {
-    if (findingVersion !== undefined && page.findingVersion !== findingVersion) onStale();
+    if (findingVersion !== undefined && page.findingVersion !== findingVersion) {
+      setState({ ...INITIAL, status: "error", failure: "stateConflict" });
+      callbacks.current.onClear();
+      callbacks.current.onStale();
+      return;
+    }
     setState((current) => ({
       items: append ? [...current.items, ...page.items] : page.items,
       hasMore: page.hasMore,
@@ -60,8 +68,10 @@ function useDispatchCandidates({ findingId, findingVersion, adapter, onStale, on
 
   function fail(error: unknown) {
     const kind = error instanceof FindingCommandError ? error.kind : "unavailable";
-    if (kind === "unauthenticated") onUnauthenticated?.();
-    setState((current) => ({ ...current, status: "error", failure: kind, loadingMore: false }));
+    const denied = kind === "unauthenticated" || kind === "forbidden";
+    setState(current => ({ ...(denied ? INITIAL : current), status: "error", failure: kind, loadingMore: false }));
+    if (denied) callbacks.current.onClear();
+    if (kind === "unauthenticated") callbacks.current.onUnauthenticated?.();
   }
 
   async function fetchPage(afterMemberId: string | null, append: boolean) {
@@ -76,17 +86,17 @@ function useDispatchCandidates({ findingId, findingVersion, adapter, onStale, on
     }
   }
 
-  useEffect(() => {
-    if (codePointLength(prefix) > PREFIX_MAX) return;
+  useLayoutEffect(() => {
     setState(INITIAL);
+    if (codePointLength(prefix) > PREFIX_MAX) return;
     const timer = window.setTimeout(() => void fetchPage(null, false), prefix ? DEBOUNCE_MS : 0);
     return () => {
       window.clearTimeout(timer);
       controller.current?.abort();
     };
-    // fetchPage 每次渲染重建；只在查询词、记录或手动重试变化时重新搜索。
+    // fetchPage 每次渲染重建；只在查询词、记录、版本、适配器或手动重试变化时重新搜索。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefix, findingId, reloadTick]);
+  }, [prefix, findingId, findingVersion, adapter, reloadTick]);
 
   return {
     state,
@@ -105,12 +115,23 @@ export interface DispatchCandidatePickerProps extends Options {
   disabled: boolean;
 }
 
-export function DispatchCandidatePicker({ value, onChange, error, disabled, ...options }: DispatchCandidatePickerProps) {
+export function DispatchCandidatePicker({ value, onChange, onClear, error, disabled, ...options }: DispatchCandidatePickerProps) {
   const uid = useId();
   const [prefix, setPrefix] = useState("");
   const [chosen, setChosen] = useState<DispatchCandidate | null>(null);
   const tooLong = codePointLength(prefix) > PREFIX_MAX;
-  const { state, retry, loadMore } = useDispatchCandidates(options, prefix);
+  function clear() {
+    setChosen(null);
+    onClear();
+  }
+  const { adapter, findingId, findingVersion } = options;
+  useLayoutEffect(() => {
+    setPrefix("");
+    clear();
+    // Clear the prior scope before displaying or submitting any candidate.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adapter, findingId, findingVersion]);
+  const { state, retry, loadMore } = useDispatchCandidates({ ...options, onClear: clear }, prefix);
 
   function pick(candidate: DispatchCandidate) {
     setChosen(candidate);

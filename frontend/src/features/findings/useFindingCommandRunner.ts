@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import {
   FindingCommandError,
   type FindingCommand,
@@ -38,6 +38,7 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   const [grade, setGrade] = useState("");
   const [errors, setErrors] = useState<{ reason?: string; grade?: string }>({});
   const [dispatch, setDispatch] = useState<DispatchValues>(EMPTY_DISPATCH);
+  const clearAssignee = () => setDispatch(value => value.assigneeMemberId ? { ...value, assigneeMemberId: "" } : value);
   const [dispatchErrors, setDispatchErrors] = useState<DispatchErrors>({});
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<FindingCommandFailureKind | null>(null);
@@ -47,7 +48,7 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   const controller = useRef<AbortController | null>(null);
   const historyRequest = useRef(0);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
@@ -163,5 +164,5 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   }
 
 
-  return { history,historyLoading,historyFailure,refreshHistory:()=>setRefresh(value=>value+1),pagePending,loadMore,actions,unavailable,active,activeId,uncertain,canSubmit,version,open,cancel:()=>{setActiveId(null);setDraftAction(null);},reason,setReason,grade,setGrade,errors,dispatch,setDispatch,dispatchErrors,pending,failure,done,submit };
+  return { history,historyLoading,historyFailure,refreshHistory:()=>setRefresh(value=>value+1),pagePending,loadMore,actions,unavailable,active,activeId,uncertain,canSubmit,version,open,cancel:()=>{setActiveId(null);setDraftAction(null);},reason,setReason,grade,setGrade,errors,dispatch,setDispatch,clearAssignee,dispatchErrors,pending,failure,done,submit };
 }
