@@ -500,4 +500,92 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
       },
     });
   });
+  await test.step("有图草稿的坐标与路径可重载、恢复并显式发布", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const key = "graph_history";
+    const name = "图版本验收";
+    const history = () => histories.get(key)!;
+    const publish = page.getByRole("button", { name: "发布当前版本" });
+    const status = (text: string) => page.getByRole("status").filter({ hasText: text });
+    const nodeButton = (label: string) => canvas.getByRole("button", { name: `流程节点 ${label}`, exact: true });
+    const x = canvas.getByLabel("节点横坐标");
+    const y = canvas.getByLabel("节点纵坐标");
+    const nav = (latest: number, published: number) => page.getByRole("navigation", { name: "已配置台账" })
+      .getByRole("button", { name: `${name} 最新 ${latest} · 已发布 ${published}`, exact: true });
+    const reopen = async (latest: number, published: number) => {
+      await page.reload();
+      await nav(latest, published).click();
+    };
+    type Workflow = NonNullable<Definition["workflow"]>;
+    const assertGraph = async (label: string, workflow: Workflow) => {
+      await nodeButton(label).click();
+      const [start, step, end] = workflow.nodes;
+      await expect(x).toHaveValue(String(step.x));
+      await expect(y).toHaveValue(String(step.y));
+      await expect(canvas.getByLabel("办理路径")).toHaveText(`${start.label} → ${label} → ${end.label}`);
+      const lines = canvas.locator("svg line");
+      await expect(lines).toHaveCount(2);
+      for (const [i, from, to] of [[0, start, step], [1, step, end]] as const) {
+        await expect(lines.nth(i)).toHaveAttribute("x1", String(from.x));
+        await expect(lines.nth(i)).toHaveAttribute("y1", String(from.y));
+        await expect(lines.nth(i)).toHaveAttribute("x2", String(to.x));
+        await expect(lines.nth(i)).toHaveAttribute("y2", String(to.y));
+      }
+    };
+
+    await page.getByRole("button", { name: "新建台账", exact: true }).click();
+    await page.getByLabel("台账标识").fill(key);
+    await page.getByLabel("台账名称").fill(name);
+    await page.getByRole("button", { name: "添加字段" }).click();
+    await page.getByLabel("字段标识").fill("quantity");
+    await page.getByLabel("字段名称").fill("数量");
+    await canvas.getByRole("button", { name: "插入办理节点" }).click();
+    await canvas.getByLabel("节点名称").fill("合成领料核对");
+    await x.fill("421");
+    await y.fill("367");
+    await page.getByRole("button", { name: "保存草稿" }).click();
+    await expect(status("已保存草稿版本 1")).toBeVisible();
+    const v1 = structuredClone(history()[0].definition.workflow!);
+    const [start, step, end] = v1.nodes;
+    expect(step).toMatchObject({ kind: "step", label: "合成领料核对", x: 421, y: 367 });
+    expect(v1.edges).toEqual([{ from: start.id, to: step.id }, { from: step.id, to: end.id }]);
+    await publish.click();
+    await expect(status("已发布版本 1")).toBeVisible();
+
+    await nodeButton(step.label).click();
+    await canvas.getByLabel("节点名称").fill("合成复核");
+    const changed = nodeButton("合成复核");
+    await changed.scrollIntoViewIfNeeded();
+    const { x: left, y: top, width, height } = (await changed.boundingBox())!;
+    const px = left + width / 2, py = top + height / 2;
+    await page.mouse.move(px, py);
+    await page.mouse.down();
+    await page.mouse.move(px + 30, py + 24, { steps: 3 });
+    await page.mouse.up();
+    const dragged = { x: Number(await x.inputValue()), y: Number(await y.inputValue()) };
+    expect(dragged.x).toBeGreaterThan(421);
+    expect(dragged.y).toBeGreaterThan(367);
+    const v2 = { ...v1, nodes: [start, { ...step, ...dragged, label: "合成复核" }, end] };
+    await page.getByRole("button", { name: "保存草稿" }).click();
+    await expect(status("已保存草稿版本 2")).toBeVisible();
+    expect(history()[0].definition.workflow).toEqual(v2);
+    await reopen(2, 1);
+    await assertGraph("合成复核", v2);
+
+    await page.getByRole("button", { name: "恢复版本 1为新草稿", exact: true }).click();
+    await expect(status("新草稿 3")).toBeVisible();
+    expect(history()[0]).toMatchObject({ version: 3, sourceVersion: 1, publishedVersion: 1 });
+    expect(history()[0].definition.workflow).toEqual(v1);
+    await reopen(3, 1);
+    await assertGraph(step.label, v1);
+    await expect(nodeButton("合成复核")).toHaveCount(0);
+
+    await publish.click();
+    await expect(status("已发布版本 3")).toBeVisible();
+    await reopen(3, 3);
+    await assertGraph(step.label, v1);
+    expect(history().map(({ version, publishedVersion, definition }) =>
+      [version, publishedVersion, definition.workflow],
+    )).toEqual([[3, 3, v1], [2, 3, v2], [1, 3, v1]]);
+  });
 });
