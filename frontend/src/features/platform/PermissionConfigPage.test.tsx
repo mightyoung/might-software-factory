@@ -94,6 +94,26 @@ describe("PermissionConfigPage", () => {
     }
   });
 
+  it("scopes role catalog reads to the current adapter and ignores superseded responses", async () => {
+    const onUnauthenticated = vi.fn();
+    const base = createSyntheticPermissionAdmin();
+    const authorized = await base.load();
+    let returnOld!: (value: typeof authorized) => void;
+    const oldLoad = vi.fn().mockReturnValue(new Promise<typeof authorized>((resolve) => { returnOld = resolve; }));
+    const deniedLoad = vi.fn().mockRejectedValue(new PermissionAdminError("forbidden"));
+    const saveRolePermissions = vi.fn(base.saveRolePermissions);
+    const view = render(<PermissionConfigPage adapter={{ load: oldLoad, saveRolePermissions }} canManage onUnauthenticated={onUnauthenticated} />);
+    expect(oldLoad).toHaveBeenCalledTimes(1);
+    const oldSignal: AbortSignal = oldLoad.mock.calls[0][0];
+    view.rerender(<PermissionConfigPage adapter={{ load: deniedLoad, saveRolePermissions }} canManage onUnauthenticated={onUnauthenticated} />);
+    expect(oldSignal.aborted).toBe(true);
+    await act(async () => { returnOld(authorized); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("没有修改权限配置");
+    expect(screen.queryByRole("button", { name: /上报人/ })).not.toBeInTheDocument();
+    expect(deniedLoad).toHaveBeenCalledTimes(1);
+    expect(saveRolePermissions).not.toHaveBeenCalled();
+  });
+
   it("retries a failed load without writing permissions", async () => {
     const base = createSyntheticPermissionAdmin();
     const load = vi.fn().mockRejectedValueOnce(new PermissionAdminError("unavailable")).mockImplementation(base.load);

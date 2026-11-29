@@ -1,16 +1,14 @@
 import { randomUuid } from "../../domain/randomUuid";
-import { useQuery } from "@tanstack/react-query";
-import { createWorkspaceQueryClient } from "../../api/workspaceQueryClient";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { LedgerConfigRouteScope } from "../../routing/ledgerConfigRouteScope";
 import { WorkbenchConfirmDialog } from "../../components/WorkbenchConfirmDialog";
 import { useUnsavedGuard } from "../../components/useUnsavedGuard";
 import { createHttpLedgerConfig } from "./model";
 import { LedgerViewPreview } from "./LedgerViewPreview";
 import { defaultWorkflow, LedgerWorkflowEditor } from "./LedgerWorkflowEditor";
-import { LedgerViewOrder } from "./LedgerViewOrder";
+import { LedgerViewOrder, configurationViews, fieldDisplayName } from "./LedgerViewOrder";
 import { ApiError, createHttpClient } from "../../api/httpClient";
 import type {
   ConfigurationSnapshot,
@@ -20,8 +18,6 @@ import type {
   LedgerField,
 } from "./model";
 import "./ledger-config.css";
-
-const listKey = ["config"] as const;
 
 const empty = (): LedgerConfiguration => ({
   name: "",
@@ -37,7 +33,7 @@ const fieldTypes = {
 };
 
 type SwitchDraft =
-  | { kind: "select"; item: ConfigurationSummary }
+  | { kind: "select"; key: string }
   | { kind: "create"; source: ConfigurationSnapshot | null }
   | { kind: "restore"; version: number };
 
@@ -48,31 +44,6 @@ type Operation = {
   sourceVersion?: number;
   send: () => Promise<ConfigurationSnapshot>;
 };
-
-const orderedViews = [
-  { property: "listFields", label: "列表字段顺序", option: "列表显示" },
-  { property: "queryFields", label: "查询字段顺序", option: "允许查询" },
-] as const;
-
-function ConfigurationOrder({ definition }: { definition: LedgerConfiguration }) {
-  return (
-    <>
-      {orderedViews.map(({ property, label }) => (
-        <div className="config-order" key={property}>
-          <p>{label}</p>
-          {definition[property].length ? (
-            <ol aria-label={label}>
-              {definition[property].map((key, index) => {
-                const field = definition.fields.find((candidate) => candidate.key === key);
-                return <li key={index}>{field?.label ? `${field.label}（${key}）` : key}</li>;
-              })}
-            </ol>
-          ) : <p>无</p>}
-        </div>
-      ))}
-    </>
-  );
-}
 
 function ConfigurationPreview({
   definition,
@@ -107,7 +78,18 @@ function ConfigurationPreview({
           ))}
         </tbody>
       </table>
-      <ConfigurationOrder definition={definition} />
+      {configurationViews.map(({ property, label }) => (
+        <div className="config-order" key={property}>
+          <p>{label}顺序</p>
+          {definition[property].length ? (
+            <ol aria-label={`${label}顺序`}>
+              {definition[property].map((key, index) => (
+                <li key={index}>{fieldDisplayName(definition, key)}</li>
+              ))}
+            </ol>
+          ) : <p>无</p>}
+        </div>
+      ))}
       {definition.workflow ? (
         <details>
           <summary>查看流程图</summary>
@@ -150,7 +132,6 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
   const runningOperation = useRef(false);
   const [recovery, setRecovery] = useState<Operation | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<SwitchDraft | null>(null);
-  useEffect(() => { setPendingSwitch(null); }, [adapter, active]);
   const dirty = snapshot
     ? JSON.stringify(draft) !== JSON.stringify(snapshot.definition)
     : Boolean(key || draft.name || draft.fields.length || draft.workflow);
@@ -177,47 +158,57 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
       setError("配置未通过校验，请检查字段标识、名称、列表和查询字段及流程配置。");
     else setError("操作未确认成功，请稍后重试。");
   }
-  const [reads] = useState(createWorkspaceQueryClient);
-  const directory = useQuery({
-    queryKey: listKey,
-    enabled: active,
-    queryFn: ({ signal }) => adapter.list(signal),
-  }, reads);
-  const loading = active && (directory.isPending || directory.isFetching);
-  const ready = active && directory.isSuccess && !loading;
-  const items = ready ? directory.data : [];
-  const loadStatus = directory.error instanceof ApiError ? directory.error.status : 0;
+  // The directory is a single active read, scoped by the remounted adapter.
+  // Null means pending, a number is failure, and an array is the current directory.
+  const [directory, setDirectory] = useState<ConfigurationSummary[] | number | null>(null);
+  const [readAttempt, retryDirectory] = useState(0);
+  const readScope = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    setDirectory(null);
+    setPendingSwitch(null);
+    // A tab activation retires reads only. In-flight writes keep their guard
+    // and may still be reconciled with their original frozen request.
+    if (!runningOperation.current) setBusy(false);
+    if (!active) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    readScope.current = controller;
+    void (async () => adapter.list(signal))()
+      .catch(cause => cause instanceof ApiError ? cause.status : 0)
+      .then(result => { if (!signal.aborted) setDirectory(result); });
+    return () => controller.abort();
+  }, [active, adapter, readAttempt]);
+  const loading = active && directory === null;
+  const items = active && Array.isArray(directory) ? directory : null;
+  const loadStatus = typeof directory === "number" ? directory : null;
   const origin = snapshot ?? copySource;
-  const missing = ready && origin !== null && !items.some(item => item.key === origin.key);
-  const unavailable = !ready || missing;
-  const hideDraft = directory.isError || missing || (!ready && origin !== null);
-  const listError = directory.isError
-    ? loadStatus === 401 ? "登录已失效，请重新登录。"
-      : loadStatus === 403 ? "你没有执行此配置操作的权限。"
-        : "无法读取台账配置。"
-    : "";
+  const inDirectory = (target: string) => items?.some(item => item.key === target);
+  const missing = !!items && !!origin && !inDirectory(origin.key);
+  const unavailable = !items || missing;
+  const hideDraft = loadStatus !== null || unavailable && !!origin;
+  const listError = loadStatus === null ? "" : loadStatus === 401 ? "登录已失效，请重新登录。"
+    : loadStatus === 403 ? "你没有执行此配置操作的权限。" : "无法读取台账配置。";
   useEffect(() => {
-    if (!missing) return;
+    if (!missing || runningOperation.current) return;
     // Drop stale details and any frozen retry, before a new render exposes controls.
     lifetime.current += 1;
     setBusy(false);
     setPendingSwitch(null);
     setRecovery(null);
     create(null);
-  }, [missing]);
+  }, [missing, busy]);
   useEffect(() => {
-    if (!active) void reads.cancelQueries();
-    else if (loadStatus === 401) onUnauthenticated();
-  }, [active, directory.error, loadStatus, onUnauthenticated, reads]);
+    if (active && loadStatus === 401) onUnauthenticated();
+  }, [active, loadStatus, onUnauthenticated]);
   useEffect(() => () => { lifetime.current += 1; }, []);
 
   function switchDraft(target: SwitchDraft, confirmed = false) {
     if (unavailable || locked || runningOperation.current || (target.kind !== "select" && !canManage)) return;
-    if (target.kind === "select" && !items.some(item => item.key === target.item.key)) return;
+    if (target.kind === "select" && !inDirectory(target.key)) return;
     if (dirty && !confirmed) {
       setPendingSwitch((current) => current ?? target);
     } else if (target.kind === "select") {
-      void select(target.item);
+      void select(target.key);
     } else if (target.kind === "create") {
       create(target.source);
     } else {
@@ -231,30 +222,39 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
     setCompared(null);
     setCopySource(null);
   }
-  function updateDirectory(next: ConfigurationSnapshot) {
-    if (reads.getQueryState(listKey)?.status !== "success") return;
-    reads.setQueryData<ConfigurationSummary[]>(listKey, current => current && [
+  function updateDirectory(next: ConfigurationSnapshot, writeScope: AbortController | null) {
+    const scope = readScope.current;
+    if (!scope || scope.signal.aborted) return;
+    // A list started on return may describe the instant before the write.
+    if (scope !== writeScope) {
+      scope.abort();
+      setDirectory(null);
+      retryDirectory(value => value + 1);
+      return;
+    }
+    setDirectory(current => Array.isArray(current) ? [
       { ...next, latestVersion: next.version },
-      ...current.filter((item) => item.key !== next.key),
-    ]);
+      ...current.filter(item => item.key !== next.key),
+    ] : current);
   }
-  async function select(item: ConfigurationSummary) {
-    const mine = lifetime.current;
+  async function select(selectedKey: string) {
+    const signal = readScope.current?.signal;
+    if (!signal || signal.aborted) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const versions = await adapter.versions(item.key);
-      if (mine !== lifetime.current) return;
+      const versions = await adapter.versions(selectedKey, signal);
+      if (signal.aborted) return;
       const latest = versions[0];
       if (!latest) throw new Error("Empty configuration history");
-      setKey(item.key);
+      setKey(selectedKey);
       showSnapshot(latest);
       setHistory(versions);
     } catch (cause) {
-      if (mine === lifetime.current) failed(cause);
+      if (!signal.aborted) failed(cause);
     } finally {
-      if (mine === lifetime.current) setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
   function create(source: ConfigurationSnapshot | null) {
@@ -268,22 +268,18 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
     setError("");
     setNotice("");
   }
-  function updateField(index: number, patch: Partial<LedgerField>) {
-    setDraft((current) => {
-      const previous = current.fields[index]!;
-      const fields = current.fields.map((field, position) =>
-        position === index ? { ...field, ...patch } : field,
-      );
-      const rename = (keys: string[]) =>
-        keys.map((value) =>
-          value === previous.key && patch.key !== undefined ? patch.key : value,
-        );
-      return {
-        ...current,
-        fields,
-        listFields: rename(current.listFields),
-        queryFields: rename(current.queryFields),
-      };
+  function updateField(index: number, patch: Partial<LedgerField> | null) {
+    setDraft(current => {
+      const fields = [...current.fields];
+      const previous = fields[index]!;
+      if (patch) fields[index] = { ...previous, ...patch };
+      else fields.splice(index, 1);
+      const next = { ...current, fields };
+      for (const { property } of configurationViews) {
+        if (!patch) next[property] = current[property].filter(key => key !== previous.key);
+        else if (patch.key !== undefined) next[property] = current[property].map(key => key === previous.key ? patch.key! : key);
+      }
+      return next;
     });
   }
   function toggleView(property: "listFields" | "queryFields", field: string) {
@@ -302,7 +298,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
       !target ||
       (action === "publish" && (dirty || !snapshot))
     ) return;
-    if (copySource && (target === copySource.key || items.some((item) => item.key === target))) {
+    if (copySource && (target === copySource.key || inDirectory(target))) {
       setError(target === copySource.key ? "新台账必须使用与来源不同的标识。" : "新台账标识已存在，请使用其他标识。");
       return;
     }
@@ -325,6 +321,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
     const { action, key: operationKey, version, sourceVersion } = operation;
     if (unavailable || busy || runningOperation.current || !(action === "publish" ? canPublish : canManage)) return;
     const mine = lifetime.current;
+    const writeScope = readScope.current;
     runningOperation.current = true;
     setBusy(true);
     setError("");
@@ -349,7 +346,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
         }
         showSnapshot(latest);
         setHistory(versions);
-        updateDirectory(latest);
+        updateDirectory(latest, writeScope);
         setNotice(`版本 ${version} 已发布；已载入最新草稿版本 ${latest.version}。`);
         return;
       }
@@ -364,7 +361,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
             }))
           : [next, ...current],
       );
-      updateDirectory(next);
+      updateDirectory(next, writeScope);
       setNotice(
         action === "publish"
           ? `已发布版本 ${next.version}。`
@@ -420,28 +417,28 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
       </div>
       {loading && <p role="status">正在载入配置…</p>}
       {(listError || (!hideDraft && error)) && <p role="alert">{listError || error}</p>}
-      {directory.isError && loadStatus !== 401 && (
+      {loadStatus !== null && loadStatus !== 401 && (
         <Button
           label="重新载入台账列表"
           isDisabled={busy}
           variant="secondary"
-          onClick={() => { void directory.refetch(); }}
+          onClick={() => retryDirectory(value => value + 1)}
         />
       )}
       {!hideDraft && notice && <p role="status">{notice}</p>}
       {!hideDraft && copySource && <p role="status">已从台账 {copySource.definition.name}（{copySource.key}）的版本 {copySource.version} 复制配置，请用新标识保存草稿。</p>}
       {!hideDraft && <div className="config-layout">
         <nav aria-label="已配置台账" className="config-list">
-          {items.length === 0 && !loading && (
+          {items?.length === 0 && (
             <p>暂无台账配置。</p>
           )}
-          {items.map((item) => (
+          {items?.map((item) => (
             <button
               key={item.key}
               type="button"
               disabled={locked}
               aria-current={snapshot?.key === item.key ? "true" : undefined}
-              onClick={() => switchDraft({ kind: "select", item })}
+              onClick={() => switchDraft({ kind: "select", key: item.key })}
             >
               {item.definition.name || item.key}
               <small>
@@ -515,7 +512,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
                     updateField(index, { required: !field.required })
                   }
                 />
-                {orderedViews.map(({ property, option }) => (
+                {configurationViews.map(({ property, option }) => (
                   <CheckboxInput
                     key={property}
                     label={option}
@@ -528,20 +525,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
                   label={`移除字段 ${index + 1}`}
                   variant="secondary"
                   isDisabled={!canManage || locked}
-                  onClick={() =>
-                    setDraft((current) => ({
-                      ...current,
-                      fields: current.fields.filter(
-                        (_, position) => position !== index,
-                      ),
-                      listFields: current.listFields.filter(
-                        (value) => value !== field.key,
-                      ),
-                      queryFields: current.queryFields.filter(
-                        (value) => value !== field.key,
-                      ),
-                    }))
-                  }
+                  onClick={() => updateField(index, null)}
                 />
               </fieldset>
             ))}
@@ -655,9 +639,9 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
                   ? "配置内容相同。"
                   : "配置内容不同，可核对下方两份配置。"}
               </p>
-              {orderedViews.map(({ property, label }) =>
+              {configurationViews.map(({ property, label }) =>
                 JSON.stringify(compared.definition[property]) !== JSON.stringify(draft[property])
-                  ? <p key={property}>{label}已变化。</p> : null,
+                  ? <p key={property}>{label}顺序已变化。</p> : null,
               )}
               <div className="config-comparison">
                 <div>

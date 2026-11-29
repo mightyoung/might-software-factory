@@ -113,7 +113,7 @@ export interface CommandInputErrors {
 }
 
 /** 本地校验；服务端仍会重新校验。意见只按码点计长、按可见字符判空。 */
-export function validateCommandInput(action: ActionDef, reason: string, grade: "" | Grade): CommandInputErrors {
+export function validateCommandInput(action: ActionDef, reason: string, grade: Grade | null): CommandInputErrors {
   const errors: CommandInputErrors = {};
   if (action.reason) {
     if ((action.cycleText ? reason.length : codePointLength(reason)) > REASON_MAX) errors.reason = `不能超过 ${REASON_MAX} 个字`;

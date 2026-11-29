@@ -494,6 +494,122 @@ describe("LedgerConfigPage", () => {
     },
   );
 
+  it.each([200, 401, 403])("ignores a retired version read with status %s after reactivation", async (status) => {
+    const api = adapter();
+    const expired = vi.fn();
+    let acceptLate!: (value: ConfigurationSnapshot[]) => void;
+    let rejectLate!: (reason: ApiError) => void;
+    const late = new Promise<ConfigurationSnapshot[]>((resolve, reject) => {
+      acceptLate = resolve;
+      rejectLate = reject;
+    });
+    let acceptCurrent!: (value: ConfigurationSnapshot[]) => void;
+    const current = new Promise<ConfigurationSnapshot[]>(resolve => { acceptCurrent = resolve; });
+    const versions = vi.mocked(api.versions);
+    versions.mockReturnValueOnce(late).mockReturnValueOnce(current);
+    const page = (active: boolean) => <LedgerConfigPage adapter={api} active={active} canManage canPublish onUnauthenticated={expired} />;
+    const { rerender } = render(page(true));
+    const directoryItem = () => screen.getByRole("button", { name: /采购申请/ });
+
+    fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+    const retiredSignal = versions.mock.calls[0][1];
+    expect(retiredSignal?.aborted).toBe(false);
+    expect(directoryItem()).toBeDisabled();
+
+    rerender(page(false));
+    expect(retiredSignal?.aborted).toBe(true);
+    rerender(page(true));
+    await waitFor(() => expect(directoryItem()).toBeEnabled());
+
+    fireEvent.click(directoryItem());
+    expect(versions).toHaveBeenCalledTimes(2);
+    const currentSignal = versions.mock.calls[1][1];
+    expect(currentSignal?.aborted).toBe(false);
+    await act(async () => {
+      if (status === 200) acceptLate([{ ...first, definition: { ...first.definition, name: "过期版本" } }]);
+      else rejectLate(new ApiError(status, "FIXTURE", null, false));
+    });
+    expect(expired).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "台账名称" })).not.toHaveValue("过期版本");
+    expect(directoryItem()).toBeDisabled();
+    await act(async () => acceptCurrent([{ ...first, definition: { ...first.definition, name: "本次版本" } }]));
+    expect(screen.getByRole("textbox", { name: "台账名称" })).toHaveValue("本次版本");
+    expect(directoryItem()).toBeEnabled();
+  });
+
+  it("keeps a pending save busy through inactive visits and retries the identical request", async () => {
+    const api = adapter();
+    let rejectSave!: (reason: ApiError) => void;
+    const original = new Promise<ConfigurationSnapshot>((_, reject) => { rejectSave = reject; });
+    const save = vi.mocked(api.save).mockReturnValueOnce(original);
+    const expired = vi.fn();
+    const page = (active: boolean) => <LedgerConfigPage adapter={api} active={active} canManage canPublish onUnauthenticated={expired} />;
+    const { rerender } = render(page(true));
+    fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+    await screen.findByRole("button", { name: "比较版本 1" });
+    fireEvent.change(screen.getByRole("textbox", { name: "台账名称" }), { target: { value: "保留的变更" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    expect(save).toHaveBeenCalledTimes(1);
+
+    rerender(page(false));
+    rerender(page(true));
+    const directoryItem = await screen.findByRole("button", { name: /采购申请/ });
+    expect(directoryItem).toBeDisabled();
+    await act(async () => rejectSave(new ApiError(0, "NETWORK", null, true)));
+    fireEvent.click(await screen.findByRole("button", { name: "重试原操作" }));
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1]).toEqual(save.mock.calls[0]);
+  });
+
+  it.each(["delayed", "already returned", "inactive", "post-write omission"] as const)(
+    "revalidates a saved new key after a %s pre-save directory read",
+    async timing => {
+      const api = adapter();
+      const summary = { ...first, latestVersion: 1 };
+      const created = { ...first, key: "new_ledger", definition: { ...first.definition, name: "新录入台账" } };
+      let resolveSave!: (saved: ConfigurationSnapshot) => void;
+      let resolvePreSaveList!: (items: typeof summary[]) => void;
+      const save = vi.mocked(api.save).mockReturnValueOnce(new Promise(resolve => { resolveSave = resolve; }));
+      const list = vi.mocked(api.list).mockResolvedValueOnce([summary]);
+      if (timing !== "inactive") list.mockReturnValueOnce(new Promise(resolve => { resolvePreSaveList = resolve; }));
+      list.mockResolvedValueOnce(timing === "post-write omission" ? [summary] : [summary, { ...created, latestVersion: 1 }]);
+      const page = (active: boolean) => <LedgerConfigPage adapter={api} active={active} canManage canPublish onUnauthenticated={() => {}} />;
+      const { rerender } = render(page(true));
+      await screen.findByRole("button", { name: /采购申请/ });
+      fireEvent.change(screen.getByRole("textbox", { name: "台账标识" }), { target: { value: created.key } });
+      fireEvent.change(screen.getByRole("textbox", { name: "台账名称" }), { target: { value: created.definition.name } });
+      fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+      expect(save).toHaveBeenCalledTimes(1);
+
+      rerender(page(false));
+      if (timing !== "inactive") {
+        rerender(page(true));
+        await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+        if (timing === "already returned") await act(async () => resolvePreSaveList([summary]));
+      }
+      await act(async () => resolveSave(created));
+      if (timing === "inactive") {
+        expect(list).toHaveBeenCalledTimes(1);
+        rerender(page(true));
+      }
+      if (timing === "delayed" || timing === "post-write omission") {
+        await act(async () => resolvePreSaveList([summary]));
+      }
+
+      if (timing === "post-write omission") {
+        await waitFor(() => expect(screen.getByRole("textbox", { name: "台账名称" })).toHaveValue(""));
+        expect(screen.queryByRole("button", { name: /新录入台账/ })).not.toBeInTheDocument();
+        expect(screen.queryByText("已保存草稿版本 1。")).not.toBeInTheDocument();
+      } else {
+        expect(await screen.findByText("已保存草稿版本 1。")).toBeInTheDocument();
+        expect(screen.getByRole("textbox", { name: "台账名称" })).toHaveValue("新录入台账");
+        expect(screen.getByRole("button", { name: /新录入台账/ })).toHaveAttribute("aria-current", "true");
+      }
+      expect(list).toHaveBeenCalledTimes(timing === "inactive" ? 2 : 3);
+    },
+  );
+
   it("reads back a lost publish response when a newer draft conflicts with an exact retry", async () => {
     const api = adapter();
     const newer = {
