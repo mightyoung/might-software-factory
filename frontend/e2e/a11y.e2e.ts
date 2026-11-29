@@ -441,3 +441,31 @@ test("编译后的 Astryx 品牌变量在明暗主题保持同源", async ({ pag
   }
   expect(accent[0]).not.toBe(accent[1]);
 });
+
+test("应用样式在 legacy 层且不覆盖 Astryx 层", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "登录" })).toBeVisible();
+  const representatives = await page.evaluate(() => {
+    const legacySelectors = Array.from(document.styleSheets).flatMap((sheet) =>
+      Array.from(sheet.cssRules).flatMap((rule) =>
+        rule instanceof CSSLayerBlockRule && rule.name === "legacy"
+          ? Array.from(rule.cssRules).flatMap((child) => child instanceof CSSStyleRule ? child.selectorText.split(",").map((selector) => selector.trim()) : [])
+          : [],
+      ),
+    );
+    return ["body", ".login-layout", ".operational-page"].map((selector) => legacySelectors.includes(selector));
+  });
+  expect(representatives).toEqual([true, true, true]);
+
+  // Site CSS has already established layer order; adding rules now cannot reorder it.
+  await page.addStyleTag({ content: `
+    @layer astryx-theme { :root { --msf-cascade-theme-probe: theme; } }
+    @layer astryx-base { :root { --msf-cascade-base-probe: base; } }
+    @layer legacy { :root { --msf-cascade-theme-probe: legacy; --msf-cascade-base-probe: legacy; } }
+  ` });
+  const winners = await page.evaluate(() => {
+    const style = getComputedStyle(document.documentElement);
+    return ["theme", "base"].map((name) => style.getPropertyValue(`--msf-cascade-${name}-probe`).trim());
+  });
+  expect(winners).toEqual(["theme", "base"]);
+});

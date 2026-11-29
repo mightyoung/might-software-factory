@@ -91,7 +91,17 @@ describe("已登录时的应用路由与导航", () => {
     dialog.showModal = function () { this.setAttribute("open", ""); };
     dialog.close = function () { this.removeAttribute("open"); };
     try {
-      renderSignedIn("demo.safety");
+      const base = createSyntheticSessionAdapter({ signedInAs: "demo.safety" });
+      const session = (await base.restore())!;
+      renderSignedIn("demo.safety", "/safety/findings", {
+        ...base,
+        restore: async () => ({
+          ...session,
+          applications: [...session.applications, {
+            id: "safety-alias", name: "安全运营入口", entryPath: "safety/findings",
+          }],
+        }),
+      });
       const home = await screen.findByRole("link", { name: "隐患台账" });
       home.focus();
       fireEvent.keyDown(home, { key: "k", ctrlKey: true });
@@ -109,6 +119,12 @@ describe("已登录时的应用路由与导航", () => {
         expect(links[0]).toHaveTextContent("隐患台账");
         expect(links[0]).toHaveAttribute("href", `${T}/safety/findings`);
       }
+      fireEvent.change(search, { target: { value: "安全运营入口" } });
+      expect(within(modal).getByRole("link", { name: "安全运营入口" })).toHaveAttribute("href", `${T}/safety/findings`);
+      fireEvent.change(search, { target: { value: "" } });
+      const sharedEntryLinks = within(modal).getAllByRole("link")
+        .filter(link => link.getAttribute("href") === `${T}/safety/findings`);
+      expect(sharedEntryLinks.map(link => link.textContent)).toEqual(["隐患台账", "安全运营入口"]);
       fireEvent.click(within(modal).getByRole("button", { name: "关闭" }));
       expect(screen.queryByRole("dialog", { name: "快捷导航" })).toBeNull();
       expect(home).toHaveFocus();

@@ -38,17 +38,21 @@ function QuickNavigation({ session, menu, onClose }: Pick<AppShellProps, "sessio
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
   }, []);
-  const applicationNames = new Map(session.applications.map(app => [app.entryPath, app.name]));
-  const pages = new Map(applicationNames);
+  const pages = new Map<string, { path: string; label: string; appName?: string }>();
+  for (const app of session.applications) {
+    pages.set(`${app.id}:${app.entryPath}`, { path: app.entryPath, label: app.name, appName: app.name });
+  }
   if (menu.status === "ready") {
     const visible = visibleMenuNodes(menu.menu.nodes, session);
     for (const item of visible.flatMap(node => node.children ?? [node])) {
-      if (item.path) pages.set(item.path, item.label);
+      if (!item.path) continue;
+      const key = `${menu.menu.applicationId}:${item.path}`;
+      pages.set(key, { path: item.path, label: item.label, appName: pages.get(key)?.appName });
     }
   }
   const term = query.trim().toLocaleLowerCase();
-  const results = [...pages].filter(([path, label]) =>
-    label.toLocaleLowerCase().includes(term) || applicationNames.get(path)?.toLocaleLowerCase().includes(term),
+  const results = [...pages].filter(([, { label, appName }]) =>
+    label.toLocaleLowerCase().includes(term) || appName?.toLocaleLowerCase().includes(term),
   );
   return <dialog ref={dialog} className="workbench-dialog quick-navigation" aria-labelledby="quick-navigation-title"
     onCancel={event => { event.preventDefault(); onClose(); }}
@@ -64,7 +68,7 @@ function QuickNavigation({ session, menu, onClose }: Pick<AppShellProps, "sessio
     <h2 id="quick-navigation-title">快捷导航</h2>
     <input ref={search} type="search" aria-label="搜索页面" placeholder="输入台账或模块名称…" value={query}
       onChange={event => setQuery(event.target.value)} />
-    {results.length ? <ul>{results.map(([path, label]) => <li key={path}>
+    {results.length ? <ul>{results.map(([key, { path, label }]) => <li key={key}>
       <RouteLink to={tenantPath(session.tenant.id, path)} onNavigate={onClose}>{label}</RouteLink>
     </li>)}</ul> : <p role="status">没有匹配的页面</p>}
     <button className="button" type="button" onClick={onClose}>关闭</button>
