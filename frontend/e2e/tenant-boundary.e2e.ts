@@ -1,6 +1,16 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-test("HTTP tenant switch clears the old role draft and foreign deep links cannot read its catalog", async ({ page }) => {
+const WCAG = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"];
+
+for (const [theme, width] of [["light", 1440], ["dark", 390]] as const)
+test(`HTTP tenant switch clears the old role draft and foreign deep links cannot read its catalog (${theme})`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  async function scan(label: string) {
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const { violations } = await new AxeBuilder({ page }).withTags(WCAG).analyze();
+    expect(violations.map(({ id, nodes }) => `${id}: ${nodes.map(({ target }) => target.join(" ")).join(", ")}`), label).toEqual([]);
+  }
   const north = { id: "fixture-north", label: "北区角色" };
   const south = { id: "fixture-south", label: "南区角色" };
   let current: typeof north | null = null;
@@ -65,6 +75,7 @@ test("HTTP tenant switch clears the old role draft and foreign deep links cannot
     await page.getByRole("button", { name: "登录", exact: true }).click();
     await expect(page).toHaveURL((url) => url.pathname === permissionPath(tenant));
     await expect(page.getByRole("heading", { name: tenant.label })).toBeVisible();
+    await page.getByRole("combobox", { name: "主题" }).selectOption(theme);
   }
 
   async function denyForeignLink(tenant: typeof north) {
@@ -72,6 +83,7 @@ test("HTTP tenant switch clears the old role draft and foreign deep links cannot
     await page.goto(permissionPath(tenant));
     await expect(page.getByRole("heading", { name: "无权访问" })).toBeVisible();
     await expect(page).toHaveURL((url) => url.pathname === permissionPath(tenant));
+    await scan("外租户无权访问页");
     await page.waitForLoadState("networkidle");
     expect(reads).toEqual(priorReads);
     expect(unexpected).toEqual([]);
@@ -83,6 +95,7 @@ test("HTTP tenant switch clears the old role draft and foreign deep links cannot
   await checkbox.press("Space");
   await expect(checkbox).toBeChecked();
   await expect(page.getByRole("button", { name: "保存", exact: true })).not.toHaveAttribute("aria-disabled", "true");
+  await scan("北区权限页（键盘修改后）");
   await page.getByRole("button", { name: `${north.label}会话用户`, exact: true }).click();
   await page.getByRole("button", { name: "退出登录" }).click();
   await expect(page.getByRole("heading", { name: "登录" })).toBeVisible();
@@ -91,6 +104,7 @@ test("HTTP tenant switch clears the old role draft and foreign deep links cannot
   await expect(checkbox).not.toBeChecked();
   await expect(page.getByRole("heading", { name: north.label })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "保存", exact: true })).toHaveAttribute("aria-disabled", "true");
+  await scan("南区权限页（无草稿）");
   expect(reads.filter((read) => read.startsWith(north.id))).toHaveLength(2);
   expect(reads.filter((read) => read.startsWith(south.id))).toHaveLength(2);
   await denyForeignLink(north);
