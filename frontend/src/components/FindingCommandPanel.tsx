@@ -1,4 +1,4 @@
-import { useId, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import type { FindingCommandAdapter } from "../adapters/findingCommands";
 import type { FindingRecord } from "../domain/finding";
 import { DispatchCandidatePicker } from "./DispatchCandidatePicker";
@@ -38,6 +38,7 @@ interface FormProps {
     values: DispatchValues;
     errors: DispatchErrors;
     onChange: (values: DispatchValues) => void;
+    onClearAssignee: () => void;
     onStale: () => void;
     onUnauthenticated?: () => void;
   };
@@ -68,6 +69,7 @@ function CommandForm({ action, reason, grade, errors, busy, retry, canSubmit, fi
             adapter={dispatch.adapter}
             value={dispatch.values.assigneeMemberId}
             onChange={(id) => dispatch.onChange({ ...dispatch.values, assigneeMemberId: id })}
+            onClear={dispatch.onClearAssignee}
             error={dispatch.errors.assignee}
             disabled={busy || fieldsBlocked}
             onStale={dispatch.onStale}
@@ -108,7 +110,17 @@ function CommandForm({ action, reason, grade, errors, busy, retry, canSubmit, fi
   );
 }
 
-export function FindingCommandPanel({ finding, adapter, refreshing = false, onChanged, onUnauthenticated, onForbidden, readBlocked=false }: FindingCommandPanelProps) {
+export function FindingCommandPanel(props: FindingCommandPanelProps) {
+  const { adapter, finding: { id } } = props;
+  const [scope, setScope] = useState(() => ({ adapter, id, generation: 0 }));
+  if (scope.adapter !== adapter || scope.id !== id) {
+    setScope({ adapter, id, generation: scope.generation + 1 });
+    return null;
+  }
+  return <ScopedCommandPanel key={scope.generation} {...props} />;
+}
+
+function ScopedCommandPanel({ finding, adapter, refreshing = false, onChanged, onUnauthenticated, onForbidden, readBlocked=false }: FindingCommandPanelProps) {
   const run = useFindingCommandRunner({ finding, adapter, onChanged, onUnauthenticated, onForbidden, readBlocked, refreshing });
   const { actions, unavailable } = run;
   const noVersion = run.version === undefined;
@@ -163,7 +175,7 @@ export function FindingCommandPanel({ finding, adapter, refreshing = false, onCh
           onGrade={run.setGrade}
           onCancel={run.cancel}
           onSubmit={run.submit}
-          dispatch={{ finding, adapter, values: run.dispatch, errors: run.dispatchErrors, onChange: run.setDispatch, onStale: onChanged, onUnauthenticated }}
+          dispatch={{ finding, adapter, values: run.dispatch, errors: run.dispatchErrors, onChange: run.setDispatch, onClearAssignee: run.clearAssignee, onStale: onChanged, onUnauthenticated }}
         />
       )}
     </div>

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import {
   FindingCommandError,
   type DispatchCandidate,
@@ -6,7 +6,6 @@ import {
   type FindingCommandAdapter,
   type FindingCommandFailureKind,
 } from "../adapters/findingCommands";
-import { createWorkspaceQueryClient } from "../api/workspaceQueryClient";
 import { codePointLength } from "../domain/findingDraft";
 
 const PREFIX_MAX = 100;
@@ -38,18 +37,25 @@ interface Options {
   findingVersion: number | undefined;
   adapter: FindingCommandAdapter;
   onStale: () => void;
+  onClear: () => void;
   onUnauthenticated?: () => void;
 }
 
 /** 按显示名前缀搜索候选：输入防抖，新请求取消旧请求，分页追加。 */
-function useDispatchCandidates({ findingId, findingVersion, adapter, onStale, onUnauthenticated }: Options, prefix: string) {
+function useDispatchCandidates({ findingId, findingVersion, adapter, onStale, onUnauthenticated, onClear }: Options, prefix: string) {
   const [state, setState] = useState<CandidateState>(INITIAL);
-  const [client] = useState(createWorkspaceQueryClient);
-  const request = useRef<readonly unknown[] | null>(null);
+  const controller = useRef<AbortController | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const callbacks = useRef({ onStale, onUnauthenticated, onClear });
+  useLayoutEffect(() => { callbacks.current = { onStale, onUnauthenticated, onClear }; });
 
   function receive(page: DispatchCandidatePage, append: boolean) {
-    if (findingVersion !== undefined && page.findingVersion !== findingVersion) onStale();
+    if (findingVersion !== undefined && page.findingVersion !== findingVersion) {
+      setState({ ...INITIAL, status: "error", failure: "stateConflict" });
+      callbacks.current.onClear();
+      callbacks.current.onStale();
+      return;
+    }
     setState((current) => ({
       items: append ? [...current.items, ...page.items] : page.items,
       hasMore: page.hasMore,
@@ -62,38 +68,31 @@ function useDispatchCandidates({ findingId, findingVersion, adapter, onStale, on
 
   function fail(error: unknown) {
     const kind = error instanceof FindingCommandError ? error.kind : "unavailable";
-    if (kind === "unauthenticated") onUnauthenticated?.();
-    setState((current) => ({ ...(kind === "forbidden" || kind === "unauthenticated" ? INITIAL : current), status: "error", failure: kind, loadingMore: false }));
-  }
-
-  function cancelRead() {
-    const queryKey = request.current;
-    request.current = null;
-    if (queryKey) void client.cancelQueries({ queryKey, exact: true });
+    const denied = kind === "unauthenticated" || kind === "forbidden";
+    setState(current => ({ ...(denied ? INITIAL : current), status: "error", failure: kind, loadingMore: false }));
+    if (denied) callbacks.current.onClear();
+    if (kind === "unauthenticated") callbacks.current.onUnauthenticated?.();
   }
 
   async function fetchPage(afterMemberId: string | null, append: boolean) {
-    cancelRead();
-    const queryKey = ["dispatch-candidates", findingId, findingVersion, prefix, afterMemberId, reloadTick];
-    request.current = queryKey;
+    controller.current?.abort();
+    const abort = new AbortController();
+    controller.current = abort;
     try {
-      const page = await client.fetchQuery({
-        queryKey,
-        queryFn: ({ signal }) => adapter.searchDispatchCandidates!(findingId, { prefix, afterMemberId, limit: PAGE_SIZE }, signal),
-      });
-      if (request.current === queryKey) receive(page, append);
+      const page = await adapter.searchDispatchCandidates!(findingId, { prefix, afterMemberId, limit: PAGE_SIZE }, abort.signal);
+      if (!abort.signal.aborted) receive(page, append);
     } catch (error) {
-      if (request.current === queryKey) fail(error);
+      if (!abort.signal.aborted) fail(error);
     }
   }
 
-  useEffect(() => {
-    if (codePointLength(prefix) > PREFIX_MAX) return;
+  useLayoutEffect(() => {
     setState(INITIAL);
+    if (codePointLength(prefix) > PREFIX_MAX) return;
     const timer = window.setTimeout(() => void fetchPage(null, false), prefix ? DEBOUNCE_MS : 0);
     return () => {
       window.clearTimeout(timer);
-      cancelRead();
+      controller.current?.abort();
     };
     // fetchPage 每次渲染重建；只在查询词、记录、版本、适配器或手动重试变化时重新搜索。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -116,12 +115,23 @@ export interface DispatchCandidatePickerProps extends Options {
   disabled: boolean;
 }
 
-export function DispatchCandidatePicker({ value, onChange, error, disabled, ...options }: DispatchCandidatePickerProps) {
+export function DispatchCandidatePicker({ value, onChange, onClear, error, disabled, ...options }: DispatchCandidatePickerProps) {
   const uid = useId();
   const [prefix, setPrefix] = useState("");
   const [chosen, setChosen] = useState<DispatchCandidate | null>(null);
   const tooLong = codePointLength(prefix) > PREFIX_MAX;
-  const { state, retry, loadMore } = useDispatchCandidates(options, prefix);
+  function clear() {
+    setChosen(null);
+    onClear();
+  }
+  const { adapter, findingId, findingVersion } = options;
+  useLayoutEffect(() => {
+    setPrefix("");
+    clear();
+    // Clear the prior scope before displaying or submitting any candidate.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adapter, findingId, findingVersion]);
+  const { state, retry, loadMore } = useDispatchCandidates({ ...options, onClear: clear }, prefix);
 
   function pick(candidate: DispatchCandidate) {
     setChosen(candidate);
@@ -144,7 +154,7 @@ export function DispatchCandidatePicker({ value, onChange, error, disabled, ...o
       />
       {tooLong && <p className="field-error">搜索词不能超过 {PREFIX_MAX} 个字</p>}
       <p className="field-hint">候选只是提示；提交时服务端会再次校验权限、版本和成员资格。</p>
-      {chosen && state.failure !== "forbidden" && state.failure !== "unauthenticated" && value === chosen.memberId && <p className="field-hint" role="status">已选：{chosen.displayName}</p>}
+      {chosen && value === chosen.memberId && <p className="field-hint" role="status">已选：{chosen.displayName}</p>}
 
       {state.status === "loading" && <p className="field-hint" role="status">正在加载候选成员…</p>}
       {state.status === "error" && (

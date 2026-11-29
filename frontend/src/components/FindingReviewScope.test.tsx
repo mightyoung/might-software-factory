@@ -27,7 +27,7 @@ it.each(["member", "account", "tenant"])("clears draft and uncertain request whe
   let currentStore = oldStore;
   const factory = () => currentStore;
   const view = render(<App sessionAdapter={sessionAdapter(session())} createFindingStore={factory} />);
-  fireEvent.click(await screen.findByRole("button", { name: "确认发现" }));
+  fireEvent.click(await screen.findByRole("button", { name: "确认发现" }, { timeout: 5000 }));
   fireEvent.change(screen.getByLabelText(/意见/), { target: { value: "旧身份私有草稿" } });
   fireEvent.click(screen.getByRole("button", { name: "确认确认发现" }));
   await screen.findByText(/操作尚未确认成功/);

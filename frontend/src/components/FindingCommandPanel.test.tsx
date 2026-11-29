@@ -1,5 +1,4 @@
-import { QueryClient } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FindingCommandPanel } from "./FindingCommandPanel";
 import { FindingCommandError, type FindingCommandAdapter } from "../adapters/findingCommands";
@@ -60,7 +59,13 @@ describe("流程命令面板", () => {
     fireEvent.change(grade, { target: { value: "INVALID" } });
     fireEvent.click(screen.getByRole("button", { name: "确认安全确认" }));
     expect(screen.getByText("请选择隐患等级")).toBeInTheDocument();
+    expect(grade).toHaveAttribute("aria-invalid", "true");
     expect(run).not.toHaveBeenCalled();
+    fireEvent.change(grade, { target: { value: "GENERAL" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认安全确认" }));
+    await waitFor(() => expect(run).toHaveBeenCalledExactlyOnceWith(
+      "f1", 4, { kind: "confirmSafety", reason: "确认现场情况", grade: "GENERAL" }, expect.anything(),
+    ));
   });
 
   it("必填意见为空或只有空白时拦截，不发请求", async () => {
@@ -196,6 +201,7 @@ describe("分派整改", () => {
     fireEvent.click(retry);
     await waitFor(() => expect(run).toHaveBeenCalledTimes(2));
     expect(run.mock.calls[1].slice(0, 3)).toEqual(["f1", 4, { kind: "dispatch", assigneeMemberId: "m2", dueAt: "2026-12-01T18:00:00+08:00", requirements: "复测防护罩" }]);
+    expect(run.mock.calls[0].slice(0, 3)).toEqual(run.mock.calls[1].slice(0, 3));
     expect(run.mock.calls[1][3].idempotencyKey).toBe(run.mock.calls[0][3].idempotencyKey);
   });
 
@@ -209,26 +215,22 @@ describe("分派整改", () => {
     expect(search).toHaveBeenLastCalledWith("f1", expect.objectContaining({ prefix: "赵" }), expect.anything());
   });
 
-  it("cancels the old scoped query after an input change and never writes on search or denial", async () => {
-    const query = vi.spyOn(QueryClient.prototype, "fetchQuery");
+  it("cancels the old scoped candidate read after an input change and never writes on search or denial", async () => {
     let finishOld!: (value: ReturnType<typeof page>) => void;
     const old = new Promise<ReturnType<typeof page>>((resolve) => { finishOld = resolve; });
     const search = vi.fn().mockReturnValueOnce(old).mockRejectedValueOnce(new FindingCommandError("forbidden"));
-    try {
-      const { run } = dispatchSetup(search);
-      fireEvent.click(screen.getByRole("button", { name: "分派整改" }));
-      await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
-      expect(query.mock.calls.filter(([call]) => call.queryKey[0] === "dispatch-candidates")).toHaveLength(1);
-      const oldSignal: AbortSignal = search.mock.calls[0][2];
-      fireEvent.change(screen.getByRole("searchbox"), { target: { value: "赵" } });
-      expect(oldSignal.aborted).toBe(true);
-      expect(search).toHaveBeenCalledTimes(1);
-      finishOld(page(people));
-      expect(await screen.findByRole("alert")).toHaveTextContent("无权");
-      expect(search).toHaveBeenCalledTimes(2);
-      expect(screen.queryByLabelText("张三")).not.toBeInTheDocument();
-      expect(run).not.toHaveBeenCalled();
-    } finally { query.mockRestore(); }
+    const { run } = dispatchSetup(search);
+    fireEvent.click(screen.getByRole("button", { name: "分派整改" }));
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+    const oldSignal: AbortSignal = search.mock.calls[0][2];
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "赵" } });
+    expect(oldSignal.aborted).toBe(true);
+    expect(search).toHaveBeenCalledTimes(1);
+    await act(async () => { finishOld(page(people)); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("无权");
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(screen.queryByLabelText("张三")).not.toBeInTheDocument();
+    expect(run).not.toHaveBeenCalled();
   });
 
   it("reports an expired candidate-lookup session exactly once, without retrying or writing", async () => {
@@ -253,11 +255,62 @@ describe("分派整改", () => {
     expect(search).toHaveBeenLastCalledWith("f1", expect.objectContaining({ afterMemberId: "m2" }), expect.anything());
   });
 
+  it.each(["unauthenticated", "forbidden"] as const)("clears a chosen candidate after %s and cannot submit it", async (kind) => {
+    const search = vi.fn().mockResolvedValueOnce(page(people, { hasMore: true, next: "m2" }))
+      .mockRejectedValueOnce(new FindingCommandError(kind));
+    const { run } = dispatchSetup(search);
+    fireEvent.click(screen.getByRole("button", { name: "分派整改" }));
+    fireEvent.click(await screen.findByLabelText("张伟"));
+    expect(screen.getByText("已选：张伟")).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/整改期限/), { target: { value: "2026-12-01T18:00" } });
+    fireEvent.change(screen.getByLabelText(/整改要求/), { target: { value: "复测防护罩" } });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(kind === "forbidden" ? "无权" : "登录已失效");
+    expect(screen.queryByText(/张伟|张三/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "加载更多" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "确认分派整改" }));
+    expect(screen.getByText("请选择整改责任人")).toBeVisible();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each(["version", "adapter"] as const)("does not render old candidates while the same finding changes %s", async (scope) => {
+    let resolveOld!: (value: ReturnType<typeof page>) => void;
+    let resolveNew!: (value: ReturnType<typeof page>) => void;
+    const oldPage = new Promise<ReturnType<typeof page>>(resolve => { resolveOld = resolve; });
+    const newPage = new Promise<ReturnType<typeof page>>(resolve => { resolveNew = resolve; });
+    const search = vi.fn().mockResolvedValueOnce(page(people, { hasMore: true, next: "m2" })).mockReturnValueOnce(oldPage);
+    const nextSearch = scope === "version" ? search.mockReturnValueOnce(newPage) : vi.fn().mockReturnValueOnce(newPage);
+    const adapter = { run: vi.fn(), searchDispatchCandidates: search };
+    const nextAdapter = scope === "version" ? adapter : { run: vi.fn(), searchDispatchCandidates: nextSearch };
+    const onChanged = vi.fn();
+    const finding = record("SAFETY_DISPATCH_PENDING");
+    const view = render(<FindingCommandPanel finding={finding} adapter={adapter} onChanged={onChanged} />);
+    fireEvent.click(screen.getByRole("button", { name: "分派整改" }));
+    fireEvent.click(await screen.findByLabelText("张伟"));
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
+    const signal: AbortSignal = search.mock.calls[1][2];
+    const version = scope === "version" ? 5 : 4;
+    view.rerender(<FindingCommandPanel finding={{ ...finding, version }} adapter={nextAdapter} onChanged={onChanged} />);
+    if (scope === "adapter") fireEvent.click(screen.getByRole("button", { name: "分派整改" }));
+    expect(signal.aborted).toBe(true);
+    expect(screen.queryByText(/张伟|张三/)).not.toBeInTheDocument();
+    await act(async () => { resolveNew(page([{ memberId: "m3", displayName: "李四" }], { findingVersion: version })); });
+    expect(await screen.findByLabelText("李四")).toBeInTheDocument();
+    await act(async () => { resolveOld(page(people)); });
+    expect(screen.getByLabelText("李四")).toBeInTheDocument();
+    expect(screen.queryByText(/张伟|张三/)).not.toBeInTheDocument();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(adapter.run).not.toHaveBeenCalled();
+    expect(nextAdapter.run).not.toHaveBeenCalled();
+  });
+
   it("候选返回的版本与详情不一致：说明记录已变化，通知刷新", async () => {
     const { onChanged } = dispatchSetup(vi.fn(async () => page(people, { findingVersion: 5 })));
     fireEvent.click(screen.getByRole("button", { name: "分派整改" }));
-    await screen.findByLabelText("张三");
-    expect(onChanged).toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent("当前状态不能分派");
+    expect(screen.queryByLabelText("张三")).not.toBeInTheDocument();
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
   it("候选 409（当前轮已有责任人）给出明确提示；失败可重试", async () => {
