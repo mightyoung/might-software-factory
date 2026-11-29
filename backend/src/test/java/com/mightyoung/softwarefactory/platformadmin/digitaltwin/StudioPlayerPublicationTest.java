@@ -28,6 +28,28 @@ class StudioPlayerPublicationTest {
         assertEquals(0, calls.get());
     }
 
+    @Test void authorizedReaderCannotQueryANonpositiveVersion() {
+        var calls = new AtomicInteger();
+        var reader = new StudioPlayerPublication((target, version) -> { calls.incrementAndGet(); return Optional.empty(); });
+        for (long version : new long[] { 0, -1 })
+            assertThrows(IllegalArgumentException.class, () -> reader.read(READER, TARGET, version));
+        assertEquals(0, calls.get());
+    }
+
+    @Test void exactScreenIsRequiredInBothLookupTargetAndDecodedSnapshot() {
+        var wrongScreen = new Target(TARGET.tenantId(), "other-floor");
+        assertThrows(Forbidden.class, () -> new StudioPlayerPublication((target, version) ->
+                Optional.of(stored(wrongScreen, 1, DRAFT.facts().canonicalSha256(), DRAFT.canonicalBytes())))
+                .read(READER, TARGET, 1L));
+
+        var otherDraft = StudioDraftDecoder.decode(new String(INPUT, StandardCharsets.UTF_8)
+                .replace("\"screenId\":\"floor\"", "\"screenId\":\"other-floor\"").getBytes(StandardCharsets.UTF_8));
+        var failure = assertThrows(IllegalStateException.class, () -> new StudioPlayerPublication((target, version) ->
+                Optional.of(stored(TARGET, 1, otherDraft.facts().canonicalSha256(), otherDraft.canonicalBytes())))
+                .read(READER, TARGET, 1L));
+        assertEquals("Invalid stored Studio publication", failure.getMessage());
+    }
+
     @Test void readsPinnedOrLatestVersionWithoutMutableByteEscape() {
         var first = stored(TARGET, 1, DRAFT.facts().canonicalSha256(), DRAFT.canonicalBytes());
         var latest = stored(TARGET, 2, DRAFT.facts().canonicalSha256(), DRAFT.canonicalBytes());
