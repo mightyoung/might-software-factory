@@ -378,8 +378,17 @@ describe("LedgerConfigPage", () => {
       />,
     );
     fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
-    fireEvent.click(await screen.findByRole("button", { name: "比较版本 1" }));
-    expect(screen.getByText("配置内容相同。")).toBeInTheDocument();
+    const compare = await screen.findByRole("button", { name: "比较版本 1" });
+    expect(screen.queryByRole("region", { name: "版本比较" })).not.toBeInTheDocument();
+    const emptyStatuses = screen.getAllByRole("status").filter((node) => !node.hasChildNodes());
+    compare.focus();
+    fireEvent.click(compare);
+    const comparisonStatus = screen.getByText("正在加载版本比较…");
+    expect(comparisonStatus).toHaveAttribute("role", "status");
+    expect(emptyStatuses).toContain(comparisonStatus);
+    expect(await screen.findByText("配置内容相同。")).toBeInTheDocument();
+    expect(comparisonStatus).toBeEmptyDOMElement();
+    expect(compare).toHaveFocus();
     fireEvent.change(screen.getByLabelText("台账名称"), { target: { value: "未保存" } });
     const restore = screen.getByRole("button", { name: "恢复版本 1为新草稿" });
     fireEvent.click(restore);
@@ -635,6 +644,31 @@ describe("LedgerConfigPage", () => {
     expect(api.publish).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps edits when comparison fails to load and retries via the same action", async () => {
+    const api = adapter();
+    vi.doMock("./LedgerConfigComparison", () => { throw new Error("load failed"); });
+    try {
+      render(<LedgerConfigPage adapter={api} canManage canPublish onUnauthenticated={vi.fn()} />);
+      fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+      const compare = await screen.findByRole("button", { name: "比较版本 1" });
+      const name = screen.getByLabelText("台账名称");
+      fireEvent.change(name, { target: { value: "未保存的台账" } });
+      compare.focus();
+      fireEvent.click(compare);
+      expect(await screen.findByRole("alert"))
+        .toHaveTextContent("版本比较加载失败");
+      expect(name).toHaveValue("未保存的台账");
+      expect(compare).toHaveFocus();
+      vi.doUnmock("./LedgerConfigComparison");
+      fireEvent.click(compare);
+      expect(await screen.findByText("配置内容不同，可核对下方两份配置。")).toBeInTheDocument();
+      expect(name).toHaveValue("未保存的台账");
+      expect(api.save).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("./LedgerConfigComparison");
+    }
+  });
+
   it("shows both lists' actual field order when only their order changes", async () => {
     const api = adapter();
     const fields = [
@@ -650,8 +684,8 @@ describe("LedgerConfigPage", () => {
     render(<LedgerConfigPage adapter={api} canManage canPublish onUnauthenticated={vi.fn()} />);
     fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
     fireEvent.click(await screen.findByRole("button", { name: "比较版本 1" }));
-    const comparison = screen.getByRole("region", { name: "版本比较" });
-    expect(within(comparison).getByText("列表字段顺序已变化。")).toBeInTheDocument();
+    const comparison = await screen.findByRole("region", { name: "版本比较" });
+    expect(await within(comparison).findByText("列表字段顺序已变化。")).toBeInTheDocument();
     expect(within(comparison).getByText("查询字段顺序已变化。")).toBeInTheDocument();
     const orders = within(comparison).getAllByRole("list");
     expect(orders.map((order) => within(order).getAllByRole("listitem").map(item => item.textContent))).toEqual([

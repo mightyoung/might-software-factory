@@ -32,6 +32,14 @@ const fieldTypes = {
   boolean: "是/否",
 };
 
+// These are already loaded for editing. Keep the comparison dependency one-way.
+const previewParts = {
+  viewOptions: configurationViews,
+  displayName: fieldDisplayName,
+  fieldTypes,
+  WorkflowEditor: LedgerWorkflowEditor,
+};
+
 type SwitchDraft =
   | { kind: "select"; key: string }
   | { kind: "create"; source: ConfigurationSnapshot | null }
@@ -44,61 +52,6 @@ type Operation = {
   sourceVersion?: number;
   send: () => Promise<ConfigurationSnapshot>;
 };
-
-function ConfigurationPreview({
-  definition,
-}: {
-  definition: LedgerConfiguration;
-}) {
-  return (
-    <div className="config-preview">
-      <p>{definition.name || "未命名台账"}</p>
-      <table>
-        <thead>
-          <tr>
-            {["字段", "类型", "必填", "列表", "查询"].map(label => <th key={label}>{label}</th>)}
-          </tr>
-        </thead>
-        <tbody>
-          {definition.fields.map((field, index) => (
-            <tr key={index}>
-              <td>
-                {field.label || "未命名字段"}
-                <small>{field.key}</small>
-              </td>
-              <td>{fieldTypes[field.type]}</td>
-              <td>{field.required ? "是" : "否"}</td>
-              <td>
-                {definition.listFields.includes(field.key) ? "显示" : "隐藏"}
-              </td>
-              <td>
-                {definition.queryFields.includes(field.key) ? "允许" : "关闭"}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {configurationViews.map(({ property, label }) => (
-        <div className="config-order" key={property}>
-          <p>{label}顺序</p>
-          {definition[property].length ? (
-            <ol aria-label={`${label}顺序`}>
-              {definition[property].map((key, index) => (
-                <li key={index}>{fieldDisplayName(definition, key)}</li>
-              ))}
-            </ol>
-          ) : <p>无</p>}
-        </div>
-      ))}
-      {definition.workflow ? (
-        <details>
-          <summary>查看流程图</summary>
-          <LedgerWorkflowEditor workflow={definition.workflow} disabled />
-        </details>
-      ) : <p>此版本未保存流程。</p>}
-    </div>
-  );
-}
 
 type LedgerConfigProps = {
   adapter: LedgerConfigAdapter;
@@ -124,6 +77,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
   const [draft, setDraft] = useState<LedgerConfiguration>(empty);
   const [history, setHistory] = useState<ConfigurationSnapshot[]>([]);
   const [compared, setCompared] = useState<ConfigurationSnapshot | null>(null);
+  const [Comparison, setComparison] = useState<typeof import("./LedgerConfigComparison").default | false>();
   const [copySource, setCopySource] = useState<ConfigurationSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -213,6 +167,16 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
       create(target.source);
     } else {
       mutate("restore", target.version);
+    }
+  }
+  function compare(entry: ConfigurationSnapshot) {
+    setCompared(entry);
+    if (!Comparison) {
+      setComparison(undefined);
+      void import("./LedgerConfigComparison").then(
+        ({ default: View }) => setComparison(() => View),
+        () => setComparison(false),
+      );
     }
   }
   function showSnapshot(next: ConfigurationSnapshot) {
@@ -615,7 +579,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
                       label={`比较版本 ${entry.version}`}
                       variant="secondary"
                       isDisabled={locked}
-                      onClick={() => setCompared(entry)}
+                      onClick={() => compare(entry)}
                     />
                     {canManage && <Button label={`复制版本 ${entry.version}为新台账`} variant="secondary" isDisabled={locked} onClick={() => switchDraft({ kind: "create", source: entry })} />}
                     {canManage && (
@@ -631,30 +595,12 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
               </ul>
             </section>
           )}
-          {compared && (
-            <section aria-label="版本比较">
-              <h2>版本 {compared.version} 与当前草稿的差异</h2>
-              <p>
-                {JSON.stringify(compared.definition) === JSON.stringify(draft)
-                  ? "配置内容相同。"
-                  : "配置内容不同，可核对下方两份配置。"}
-              </p>
-              {configurationViews.map(({ property, label }) =>
-                JSON.stringify(compared.definition[property]) !== JSON.stringify(draft[property])
-                  ? <p key={property}>{label}顺序已变化。</p> : null,
-              )}
-              <div className="config-comparison">
-                <div>
-                  <h3>历史版本 {compared.version}</h3>
-                  <ConfigurationPreview definition={compared.definition} />
-                </div>
-                <div>
-                  <h3>当前草稿</h3>
-                  <ConfigurationPreview definition={draft} />
-                </div>
-              </div>
-            </section>
-          )}
+          <span role="status">
+            {compared && Comparison === undefined && "正在加载版本比较…"}
+          </span>
+          {compared && (Comparison
+            ? <Comparison compared={compared} draft={draft} parts={previewParts} />
+            : Comparison === false && <p role="alert">版本比较加载失败。可再次比较，或处理未保存修改后刷新页面。</p>)}
         </div>
       </div>}
     </section>

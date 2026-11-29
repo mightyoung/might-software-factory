@@ -10,12 +10,15 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
   });
   const editorRequests: string[] = [];
+  const comparisonRequests: string[] = [];
   const permissionReads: string[] = [];
   const configurationReads: string[] = [];
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
     if (request.resourceType() === "script" && /\/(?:ledgerConfig|platform)\/[^/]*ConfigPage\.|\/assets\/LedgerConfigPage-[^/]+\.js$/.test(path))
       editorRequests.push(request.url());
+    if (request.resourceType() === "script" && /\/ledgerConfig\/LedgerConfigComparison\.tsx$|\/assets\/LedgerConfigComparison-[^/]+\.js$/.test(path))
+      comparisonRequests.push(path);
     if (request.method() === "GET" && /^\/api\/v1\/admin\/(roles|permissions)$/.test(path))
       permissionReads.push(path);
     if (request.method() === "GET" && path.startsWith("/api/v1/admin/ledger-configurations"))
@@ -221,10 +224,15 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   expect(approval.id).toMatch(/^step_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/);
   expect(approval).toMatchObject({ kind: "step", x: 525, y: dragY });
   expect(workflow.edges).toEqual([{ from: "start", to: approval.id }, { from: approval.id, to: "end" }]);
-  await page.getByRole("button", { name: "比较版本 1", exact: true }).click();
+  const compare = page.getByRole("button", { name: "比较版本 1", exact: true });
+  expect(comparisonRequests).toEqual([]);
+  await compare.focus();
+  await page.keyboard.press("Enter");
   await expect(page.getByRole("region", { name: "版本比较" })).toContainText(
     "配置内容不同",
   );
+  expect(comparisonRequests).toHaveLength(1);
+  await expect(compare).toBeFocused();
   const comparison = page.getByRole("region", { name: "版本比较" });
   await expect(comparison.getByText("此版本未保存流程。", { exact: true })).toBeVisible();
   await comparison.getByText("查看流程图", { exact: true }).click();
