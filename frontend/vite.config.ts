@@ -11,10 +11,29 @@ export default defineConfig(({ mode, command }) => ({
   } : {},
   plugins: [react()],
   build: {
+    // CI uses the import graph to budget entry and deferred dependencies.
+    manifest: true,
+    // Compact the production output without moving lazy boundaries.
+    minify: "terser",
+    terserOptions: { compress: { passes: 2 }, maxWorkers: 2 },
     rolldownOptions: {
       output: {
         codeSplitting: {
           groups: [{
+            // This helper is called by both entry and lazy UI chunks. If Rolldown
+            // co-locates it with a React consumer, ui-core can import itself
+            // indirectly and run that consumer before the React wrapper initializes.
+            name: "vite-preload",
+            test: /vite\/preload-helper\.js$/,
+            includeDependenciesRecursively: false,
+          }, {
+            // Intl code is shared by Astryx. Keep this vendor chunk free of
+            // app components that depend on ui-core itself.
+            name: "intl-format",
+            tags: ["$initial"],
+            test: /node_modules[\\/](?:@formatjs[\\/][^\\/]+|intl-messageformat)[\\/]/,
+            includeDependenciesRecursively: false,
+          }, {
             // Compress the already-eager Astryx and React modules together. Do not pull
             // page-only modules or their other dependencies into the initial graph.
             name: "ui-core",

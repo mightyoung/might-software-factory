@@ -57,6 +57,23 @@ describe("stable standard write requests", () => {
   function form(a: EntityLedgerAdapter, unauthenticated = vi.fn()) {
     return render(<EntityLedgerForm definition={DEF} use="EDIT" adapter={a} record={RECORD} owner="t/a" draftKey="edit" onSuccess={vi.fn()} onUnauthenticated={unauthenticated} onRefresh={vi.fn()} />);
   }
+  it("associates invalid metadata text with its field and preserves empty optional values as null", async () => {
+    const a = adapter();
+    form(a);
+    const note = screen.getByLabelText("说明");
+    fireEvent.change(note, { target: { value: "🔧".repeat(4001) } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(note).toHaveAccessibleDescription("字符无效或超过长度限制。");
+    expect(a.update).not.toHaveBeenCalled();
+    fireEvent.change(note, { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("编号 *"), { target: { value: "  W-01  " } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(a.update).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(a.update).mock.calls[0]?.[2]).toEqual({
+      code: "  W-01  ", note: null, external: null, count: 2, when: null, state: "NORMAL",
+    });
+  });
+
   it("unknown submit preserves input and repeats exactly the same key only after a manual retry", async () => {
     const a = adapter();vi.mocked(a.update).mockRejectedValue(new ApiError(0, "NETWORK", null, true));form(a);
     fireEvent.change(screen.getByLabelText("编号 *"), { target: { value: "kept" } });fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -68,4 +85,26 @@ describe("stable standard write requests", () => {
   it.each([[403, "ACCESS_DENIED", "没有执行权限"], [409, "VERSION_CONFLICT", "其他人修改"], [409, "DEFINITION_CONFLICT", "字段定义已更新"], [409, "TOOL_IN_USE", "请先完成归还接收"]] as const)("HTTP%s/%s retains the original values", async (status, code, message) => {
     const a = adapter();vi.mocked(a.update).mockRejectedValue(new ApiError(status, code, null, false));form(a);fireEvent.change(screen.getByLabelText("编号 *"), { target: { value: "kept" } });fireEvent.click(screen.getByRole("button", { name: "保存" }));expect(await screen.findByRole("alert")).toHaveTextContent(message);expect(screen.getByLabelText("编号 *")).toHaveValue("kept");expect(a.update).toHaveBeenCalledTimes(1);
   });
+});
+
+it("drops rows immediately when unchanged-route grants are revoked", async () => {
+  const a = adapter();
+  const route = parseEntityRoute("apps/inventory/entities/widget")!;
+  const common = { adapter: a, route, tenantId: "t", actorId: "a", onUnauthenticated: vi.fn() };
+  const view = render(<EntityLedgerPage {...common} permissions={["widget.read"]} />);
+  expect(await screen.findByText("W-01")).toBeInTheDocument();
+  view.rerender(<EntityLedgerPage {...common} permissions={[]} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("当前没有执行此操作的权限");
+  expect(screen.queryByText("W-01")).not.toBeInTheDocument();
+  expect(a.query).toHaveBeenCalledTimes(1);
+});
+
+it("hides unverified rows of the previous page while a fresh page is being authorized", async () => {
+  const a = adapter();
+  page(a);
+  expect(await screen.findByText("W-01")).toBeInTheDocument();
+  vi.mocked(a.query).mockImplementationOnce(() => new Promise(() => {}));
+  fireEvent.change(screen.getByRole("combobox", { name: "每页条数" }), { target: { value: "50" } });
+  expect(await screen.findByText("查询中…")).toBeInTheDocument();
+  expect(screen.queryByText("W-01")).not.toBeInTheDocument();
 });

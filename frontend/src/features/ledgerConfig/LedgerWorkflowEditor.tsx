@@ -1,8 +1,12 @@
+import { randomUuid } from "../../domain/randomUuid";
 import { Button } from "@astryxdesign/core/Button";
-import { useRef, useState, type PointerEvent } from "react";
+import { lazy, Suspense, useRef, useState, type PointerEvent } from "react";
 import type { LedgerConfiguration } from "./model";
 import "./ledger-workflow.css";
-import { LedgerNodeProperties } from "./LedgerNodeProperties";
+
+const LedgerNodeProperties = lazy(() => import("./LedgerNodeProperties").catch(() => ({
+  default: () => <p role="alert">未能加载节点配置，请刷新后重试。</p>,
+})));
 
 type Workflow = NonNullable<LedgerConfiguration["workflow"]>;
 type Node = Workflow["nodes"][number];
@@ -26,9 +30,8 @@ export function LedgerWorkflowEditor({
   workflow: Workflow;
   fields?: LedgerConfiguration["fields"];
   disabled: boolean;
-  onChange: (workflow: Workflow) => void;
+  onChange?: (workflow: Workflow) => void;
 }) {
-  const stateRenameOrigins = useRef(new Map<number, { from: string; value: string }>());
   const [selectedId, setSelectedId] = useState("start");
   const [preview, setPreview] = useState<{
     id: string;
@@ -38,6 +41,7 @@ export function LedgerWorkflowEditor({
   const canvas = useRef<HTMLDivElement>(null);
   const drag = useRef<{
     id: string;
+    pointerId: number;
     x: number;
     y: number;
   } | null>(null);
@@ -68,10 +72,10 @@ export function LedgerWorkflowEditor({
   }
   function update(patch: Partial<Node>, id = selected?.id) {
     if (disabled || !id) return;
-    onChange({ ...workflow, nodes: patchNode(patch, id) });
+    onChange?.({ ...workflow, nodes: patchNode(patch, id) });
   }
   function route(nodes: Node[]) {
-    onChange({
+    onChange?.({
       ...workflow,
       nodes,
       edges: nodes
@@ -86,7 +90,7 @@ export function LedgerWorkflowEditor({
     const before = nodes[position - 1];
     const after = nodes[position];
     const node: Node = {
-      id: "step_" + crypto.randomUUID().replaceAll("-", ""),
+      id: "step_" + randomUuid().replaceAll("-", ""),
       kind: "step",
       label: "办理",
       x: Math.round((before.x + after.x) / 2),
@@ -115,13 +119,14 @@ export function LedgerWorkflowEditor({
   }
   function dragNode(event: PointerEvent<HTMLButtonElement>, commit = false) {
     const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId) return;
     const rect = canvas.current?.getBoundingClientRect();
     const node = workflow.nodes.find((node) => node.id === current?.id);
     if (commit) {
       drag.current = null;
       setPreview(null);
     }
-    if (disabled || !current || !node || !rect?.width || !rect.height) return;
+    if (disabled || !node || !rect?.width || !rect.height) return;
     const dx = event.clientX - current.x;
     const dy = event.clientY - current.y;
     const point = {
@@ -135,61 +140,21 @@ export function LedgerWorkflowEditor({
     }
   }
 
-  function renameState(index: number, value: string) {
-    if (disabled) return;
-    const previous = workflow.states![index];
-    const pending = stateRenameOrigins.current.get(index);
-    const origin = pending?.value === previous ? pending.from : previous;
-    const unique = value !== "" && !workflow.states!.some((state, position) => position !== index && state === value);
-    if (unique) stateRenameOrigins.current.delete(index);
-    else stateRenameOrigins.current.set(index, { from: origin, value });
-    const states = workflow.states!.map((state, position) => position === index ? value : state);
-    const nodes = workflow.nodes.map((node) => {
-      if (!unique || !node.transitions) return node;
-      const transitions = Object.fromEntries(
-        Object.entries(node.transitions).map(([action, state]) => [
-          action,
-          state === origin ? value : state,
-        ]),
-      );
-      return { ...node, transitions };
-    });
-    onChange({ ...workflow, states, nodes });
+  function cancelDrag(event?: PointerEvent<HTMLButtonElement>) {
+    if (event && drag.current?.pointerId !== event.pointerId) return;
+    drag.current = null;
+    setPreview(null);
   }
 
   return (
     <section aria-label="流程设计" className="workflow-editor">
       <h2>流程设计</h2>
-      <fieldset disabled={disabled}>
-        <legend>台账业务状态</legend>
-        {(workflow.states ?? []).map((state, index) => (
-          <div className="config-actions" key={index}>
-            <label>
-              业务状态 {index + 1}
-              <input maxLength={120} value={state} onChange={(event) => renameState(index, event.target.value)} />
-            </label>
-            <Button
-              label={`移除业务状态 ${index + 1}`}
-              variant="secondary"
-              isDisabled={disabled}
-              onClick={() => {
-                stateRenameOrigins.current = new Map([...stateRenameOrigins.current]
-                  .filter(([position]) => position !== index)
-                  .map(([position, origin]) => [position > index ? position - 1 : position, origin]));
-                onChange({ ...workflow, states: workflow.states!.filter((_, position) => position !== index) });
-              }}
-            />
-          </div>
-        ))}
-        <Button
-          label="添加业务状态"
-          variant="secondary"
-          isDisabled={disabled || (workflow.states?.length ?? 0) >= 100}
-          onClick={() => {
-            if (!disabled) onChange({ ...workflow, states: [...(workflow.states ?? []), ""] });
-          }}
-        />
-      </fieldset>
+      <label>
+        业务状态（每行一个）
+        <textarea disabled={disabled} value={workflow.states?.join("\n") ?? ""} onChange={event =>
+          onChange?.({ ...workflow, states: event.target.value ? event.target.value.split("\n") : undefined })
+        } />
+      </label>
       <div className="workflow-canvas" ref={canvas} aria-label="流程画布">
         <svg
           viewBox="0 0 1000 1000"
@@ -237,19 +202,18 @@ export function LedgerWorkflowEditor({
             }}
             onPointerDown={(event) => {
               setSelectedId(node.id);
-              if (disabled || event.button !== 0) return;
+              if (disabled || event.button !== 0 || drag.current) return;
               drag.current = {
                 id: node.id,
+                pointerId: event.pointerId,
                 x: event.clientX,
                 y: event.clientY,
               };
               event.currentTarget.setPointerCapture?.(event.pointerId);
             }}
             onPointerMove={dragNode}
-            onPointerCancel={() => {
-              drag.current = null;
-              setPreview(null);
-            }}
+            onPointerCancel={cancelDrag}
+            onLostPointerCapture={cancelDrag}
             onPointerUp={(event) => dragNode(event, true)}
           >
             {node.label || "未命名"}
@@ -286,7 +250,9 @@ export function LedgerWorkflowEditor({
               onChange={(event) => update({ label: event.target.value })}
             />
           </label>
-          <LedgerNodeProperties node={selected} fields={fields} states={workflow.states ?? []} onChange={update} />
+          <Suspense fallback={<p role="status">正在载入节点配置…</p>}>
+            <LedgerNodeProperties node={selected} fields={fields} states={workflow.states ?? []} onChange={update} />
+          </Suspense>
           <div className="workflow-coordinates">
             {(["x", "y"] as const).map((axis) => (
               <label key={axis}>
@@ -312,7 +278,8 @@ export function LedgerWorkflowEditor({
           isDisabled={disabled}
           onClick={() => {
             if (!disabled) {
-              onChange({ ...workflow, ...defaultWorkflow() });
+              cancelDrag();
+              onChange?.({ ...workflow, ...defaultWorkflow() });
               setSelectedId("start");
             }
           }}

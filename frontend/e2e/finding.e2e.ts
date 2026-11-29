@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { openFindingReport, openInTab, selectReportOrganization } from "./findingForm";
 
 async function signIn(page: Page) {
@@ -106,23 +106,81 @@ test("流程：新建上报 → 确认发现 → 安全确认（需选等级）�
   await expect(detail.locator(".status-current")).toHaveText("待安全派单");
   await expect(detail.locator(".status-muted")).toHaveText("重大");
 
-  // 分派整改：搜索候选（按姓名开头）、选责任人、填期限与要求
-  await detail.getByRole("button", { name: "分派整改" }).click();
-  await detail.getByLabel("按姓名开头搜索成员").fill("李");
-  await detail.getByLabel("李四").check();
-  await expect(detail.getByText("已选：李四")).toBeVisible();
-  // 分派表单（含候选列表）的无障碍扫描；其余界面见 a11y.e2e.ts
+  const inline = new URL(tab.url());
+  expect(inline.searchParams.get("caseId")).toBeTruthy();
+  inline.searchParams.delete("tab");
+
+  const dispatchWrites: string[] = [];
+  page.context().on("request", request => {
+    if (request.method() === "POST" && /^\/api\/v1\/findings\/[^/]+\/dispatch$/.test(new URL(request.url()).pathname)) {
+      dispatchWrites.push(request.url());
+    }
+  });
+  async function chooseCandidate(visiblePage: Page, currentDetail: Locator) {
+    const open = currentDetail.getByRole("button", { name: "分派整改" });
+    await open.focus();
+    await visiblePage.keyboard.press("Enter");
+    const form = currentDetail.getByRole("form", { name: "分派整改" });
+    await expect(form).toBeVisible();
+    const search = form.getByRole("searchbox", { name: "按姓名开头搜索成员" });
+    await search.focus();
+    await visiblePage.keyboard.type("李");
+    const candidate = form.getByRole("radio", { name: "李四" });
+    await expect(candidate).toBeVisible();
+    await search.press("Tab");
+    await expect(candidate).toBeFocused();
+    await visiblePage.keyboard.press("Space");
+    await expect(candidate).toBeChecked();
+    await expect(form.getByText("已选：李四")).toBeVisible();
+    return form;
+  }
+  async function cancelDispatch(visiblePage: Page, form: Locator) {
+    await form.getByRole("button", { name: "取消" }).focus();
+    await visiblePage.keyboard.press("Enter");
+    await expect(form).toHaveCount(0);
+  }
+
+  // Preserve the original pop-out WCAG A/AA witness separately from the full-page scans below.
+  const popupDispatch = await chooseCandidate(tab, detail);
   const axe = await new AxeBuilder({ page: tab }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
   expect(axe.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`)).toEqual([]);
-  await detail.getByRole("button", { name: "确认分派整改" }).click();
-  await expect(detail.getByText("请填写整改期限")).toBeVisible();
-  await expect(detail.getByText("请填写整改要求")).toBeVisible();
-  await detail.getByLabel(/整改期限/).fill("2027-01-15T18:00");
-  await detail.getByLabel(/整改要求/).fill("加装防护罩并复测");
-  await detail.getByRole("button", { name: "确认分派整改" }).click();
-  await expect(detail.locator(".status-current")).toHaveText("整改中");
+  await cancelDispatch(tab, popupDispatch);
+  const closePopup = detail.getByRole("button", { name: "关闭详情" });
+  await closePopup.focus();
+  await expect(closePopup).toBeFocused();
+  await tab.keyboard.press("Space");
+  await expect.poll(async () => tab.isClosed() || await detail.count() === 0).toBe(true);
+  expect(dispatchWrites).toEqual([]);
+
+  // Verify both actual themes in the normal workbench before the only dispatch write.
+  await page.goto(inline.toString());
+  await expect(page.getByRole("heading", { name: "隐患台账" })).toBeVisible();
+  const inlineDetail = page.getByLabel("隐患详情面板");
+  await expect(inlineDetail.locator(".status-current")).toHaveText("待安全派单");
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const dispatch = await chooseCandidate(page, inlineDetail);
+    const submit = dispatch.getByRole("button", { name: "确认分派整改" });
+    await submit.focus();
+    await page.keyboard.press("Enter");
+    await expect(dispatch.getByText("请填写整改期限")).toBeVisible();
+    await expect(dispatch.getByText("请填写整改要求")).toBeVisible();
+    await expect(dispatch.getByLabel(/整改期限/)).toHaveAccessibleDescription(/请填写整改期限/);
+    await expect(dispatch.getByLabel(/整改要求/)).toHaveAccessibleDescription("请填写整改要求");
+    const { violations } = await new AxeBuilder({ page }).analyze();
+    expect(violations.map(({ id, nodes }) => `${id}: ${nodes.map(node => node.target.join(" ")).join(" | ")}`), theme).toEqual([]);
+    expect(dispatchWrites).toEqual([]);
+
+    if (theme === "light") await cancelDispatch(page, dispatch);
+  }
+  await inlineDetail.getByLabel(/整改期限/).fill("2027-01-15T18:00");
+  await inlineDetail.getByLabel(/整改要求/).fill("加装防护罩并复测");
+  await inlineDetail.getByRole("button", { name: "确认分派整改" }).click();
+  await expect(inlineDetail.locator(".status-current")).toHaveText("整改中");
+  expect(dispatchWrites).toHaveLength(1);
   // 当前轮已有责任人：证据终结发布前不能提交整改
-  await expect(detail.getByRole("button", { name: "提交整改" })).toBeDisabled();
+  await expect(inlineDetail.getByRole("button", { name: "提交整改" })).toBeDisabled();
 });
 
 test("不成立关闭：人员确认阶段填意见后终止，终态没有任何动作", async ({ page }) => {

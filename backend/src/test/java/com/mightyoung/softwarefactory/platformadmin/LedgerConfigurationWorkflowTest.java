@@ -111,6 +111,34 @@ class LedgerConfigurationWorkflowTest {
         assertThat(json.readValue(legacyGraph, Definition.class)).isEqualTo(withWorkflow(linear()));
     }
 
+    @Test void legacyNullPolicyMetadataNormalizesToTheOriginalSaveReceipt() {
+        String legacy = """
+                {"requestId":"11111111-1111-4111-8111-111111111111","expectedVersion":0,
+                 "definition":{"name":"采购","fields":[{"key":"quantity","label":"数量","type":"number","required":true}],
+                 "listFields":["quantity"],"queryFields":["quantity"],"workflow":{
+                 "nodes":[{"id":"start","kind":"start","label":"登记","x":0,"y":0},
+                 {"id":"end","kind":"end","label":"完成","x":1000,"y":1000}],
+                 "edges":[{"from":"start","to":"end"}]}}}
+                """;
+        var input = json.readTree(legacy);
+        var compatible = (tools.jackson.databind.node.ObjectNode) input.path("definition").path("workflow");
+        compatible.putNull("states");
+        var node = (tools.jackson.databind.node.ObjectNode) compatible.path("nodes").get(0);
+        node.putNull("transitions");
+        node.putNull("fieldRules");
+        node.putNull("approval");
+        SaveRequest omitted = json.readValue(legacy, SaveRequest.class);
+        SaveRequest retry = json.readValue(input.toString(), SaveRequest.class);
+        assertThat(retry).isEqualTo(omitted);
+        assertThatCode(() -> LedgerConfigurationService.validDefinition(retry.definition(), true))
+                .doesNotThrowAnyException();
+        // Replays compare the serialized SaveRequest as JSONB, not the raw wire bytes.
+        assertThat(json.readTree(json.writeValueAsString(retry))).isEqualTo(json.readTree(legacy));
+        assertThat(json.readTree(json.writeValueAsString(omitted))).isEqualTo(json.readTree(legacy));
+        var amended = new SaveRequest(retry.requestId(), retry.expectedVersion(), configured());
+        assertThat(json.readTree(json.writeValueAsString(amended))).isNotEqualTo(json.readTree(legacy));
+    }
+
     @Test void incompleteReferencesCanBeSavedButMustResolveBeforePublication() {
         for (Definition draft : List.of(
                 rules(Map.of("enter", "未知状态"), null, null),

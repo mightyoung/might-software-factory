@@ -2,10 +2,15 @@ import { Button } from "@astryxdesign/core/Button";
 import { useLayoutEffect, useRef } from "react";
 import type { LedgerConfiguration } from "./model";
 
-export const ledgerViews = [
-  { property: "listFields", label: "列表字段", toggleLabel: "列表显示" },
-  { property: "queryFields", label: "查询字段", toggleLabel: "允许查询" },
+export const configurationViews = [
+  { property: "listFields", label: "列表字段", option: "列表显示" },
+  { property: "queryFields", label: "查询字段", option: "允许查询" },
 ] as const;
+
+export function fieldDisplayName(definition: LedgerConfiguration, key: string) {
+  const field = definition.fields.find(candidate => candidate.key === key);
+  return field?.label ? `${field.label}（${key}）` : key;
+}
 
 export function LedgerViewOrder({
   definition,
@@ -34,7 +39,7 @@ export function LedgerViewOrder({
 
   return (
     <>
-      {ledgerViews.map(({ property, label }) => {
+      {configurationViews.map(({ property, label }) => {
         const occurrences = new Map<string, number>();
         return (
           <fieldset key={property}>
@@ -44,8 +49,7 @@ export function LedgerViewOrder({
             ) : (
               <ol aria-label={label}>
                 {definition[property].map((key, index) => {
-                  const field = definition.fields.find((candidate) => candidate.key === key);
-                  const name = field?.label ? `${field.label}（${key}）` : key || "未命名字段";
+                  const name = fieldDisplayName(definition, key) || "未命名字段";
                   const occurrence = occurrences.get(key) ?? 0;
                   occurrences.set(key, occurrence + 1);
                   return (
