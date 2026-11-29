@@ -64,6 +64,7 @@ test("HTTP 已登录默认页和业务台账深链接分别满足冷启动预算
   // Copy only session state, not browser cache. Each route starts in an isolated context.
   const landingContext = await browser.newContext({ baseURL, storageState });
   const ledgerContext = await browser.newContext({ baseURL, storageState });
+  const configContext = await browser.newContext({ baseURL, storageState });
   try {
     const landing = await landingContext.newPage();
     await landing.goto("/");
@@ -92,12 +93,14 @@ test("HTTP 已登录默认页和业务台账深链接分别满足冷启动预算
     }
 
     // The shared settings chunk is allowed for configuration, not its role API.
-    const configOnly = await ledgerContext.newPage();
-    const configGrants: string[] = [];
+    const configOnly = await configContext.newPage();
+    const configGrants = ["ledger.configuration.read"];
+    const publishedReads: string[] = [];
     const roleReads: string[] = [];
     configOnly.on("request", request => {
       const path = new URL(request.url()).pathname;
       if (/^\/api\/v1\/admin\/(?:permissions|roles)$/.test(path)) roleReads.push(path);
+      if (/^\/api\/v1\/ledgers(?:\/|$)/.test(path) || /\/assets\/PublishedLedgersPage-/.test(path)) publishedReads.push(path);
     });
     await configOnly.route("**/api/v1/session/bootstrap", async route => {
       const response = await route.fetch();
@@ -114,6 +117,13 @@ test("HTTP 已登录默认页和业务台账深链接分别满足冷启动预算
           ({ id: "ledger-config", label: "台账配置", path: "platform/ledger-configurations", permission })) } },
     }));
     await configOnly.route("**/api/v1/admin/ledger-configurations", route => route.fulfill({ json: { items: [] } }));
+    // A cold direct link is denied even to an authenticated Platform configuration reader.
+    await configOnly.goto(`${tenantPath}/platform/ledgers`);
+    await expect(configOnly.getByRole("heading", { name: "无权访问" })).toBeVisible();
+    await configOnly.waitForLoadState("networkidle");
+    expect(publishedReads).toEqual([]);
+
+    configGrants.length = 0;
     await configOnly.goto(`${tenantPath}/platform/permissions`);
     await expect(configOnly.getByRole("heading", { name: "无权访问" })).toBeVisible();
     await configOnly.waitForLoadState("networkidle");
@@ -170,6 +180,6 @@ test("HTTP 已登录默认页和业务台账深链接分别满足冷启动预算
     expect([...ledgerAssets].some((file) => /OfficeDialog|LedgerConfigPage|PermissionConfigPage/.test(file))).toBe(false);
     console.log(`Authenticated cold landing: ${landingTotals.js} B JS, ${landingTotals.css} B CSS; ledger deep link: ${ledgerTotals.js} B JS, ${ledgerTotals.css} B CSS; extra ${extraTotals.js} B JS, ${extraTotals.css} B CSS (gzip)`);
   } finally {
-    await Promise.all([landingContext.close(), ledgerContext.close()]);
+    await Promise.all([landingContext.close(), ledgerContext.close(), configContext.close()]);
   }
 });

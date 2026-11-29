@@ -10,12 +10,15 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
   });
   const editorRequests: string[] = [];
+  const comparisonRequests: string[] = [];
   const permissionReads: string[] = [];
   const configurationReads: string[] = [];
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
     if (request.resourceType() === "script" && /\/(?:ledgerConfig|platform)\/[^/]*ConfigPage\.|\/assets\/LedgerConfigPage-[^/]+\.js$/.test(path))
       editorRequests.push(request.url());
+    if (request.resourceType() === "script" && /\/ledgerConfig\/LedgerConfigComparison\.tsx$|\/assets\/LedgerConfigComparison-[^/]+\.js$/.test(path))
+      comparisonRequests.push(path);
     if (request.method() === "GET" && /^\/api\/v1\/admin\/(roles|permissions)$/.test(path))
       permissionReads.push(path);
     if (request.method() === "GET" && path.startsWith("/api/v1/admin/ledger-configurations"))
@@ -87,6 +90,7 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   };
   const versions: Snapshot[] = [];
   let loseNextSaveResponse = false;
+  let directoryFailure = 0;
   const receipts = new Map<string, { body: unknown; snapshot: Snapshot }>();
   const histories = new Map<string, Snapshot[]>([["purchase", versions]]);
   const saveAttempts: { key: string; expectedVersion: number }[] = [];
@@ -95,6 +99,10 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     const key = path.split("/")[5];
     const current = key ? histories.get(key) ?? [] : [];
     if (route.request().method() === "GET") {
+      if (!key && directoryFailure) {
+        await route.fulfill({ status: directoryFailure, json: { code: "FIXTURE", message: "fixture" } });
+        return;
+      }
       await route.fulfill({
         json: path.endsWith("/versions")
           ? { versions: current }
@@ -216,10 +224,15 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   expect(approval.id).toMatch(/^step_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/);
   expect(approval).toMatchObject({ kind: "step", x: 525, y: dragY });
   expect(workflow.edges).toEqual([{ from: "start", to: approval.id }, { from: approval.id, to: "end" }]);
-  await page.getByRole("button", { name: "比较版本 1", exact: true }).click();
+  const compare = page.getByRole("button", { name: "比较版本 1", exact: true });
+  expect(comparisonRequests).toEqual([]);
+  await compare.focus();
+  await page.keyboard.press("Enter");
   await expect(page.getByRole("region", { name: "版本比较" })).toContainText(
     "配置内容不同",
   );
+  expect(comparisonRequests).toHaveLength(1);
+  await expect(compare).toBeFocused();
   const comparison = page.getByRole("region", { name: "版本比较" });
   await expect(comparison.getByText("此版本未保存流程。", { exact: true })).toBeVisible();
   await comparison.getByText("查看流程图", { exact: true }).click();
@@ -285,9 +298,23 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   expect(nativeLeaveDialogs).toEqual([]);
   page.off("dialog", nativeLeave);
   await expect(page.locator(".ledger-row").first()).toBeVisible();
+  directoryFailure = 503;
+  const writesBeforeDenial = saveAttempts.length;
   await page.goBack();
   await expect(page.getByRole("heading", { name: "台账配置" })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("无法读取台账配置");
+  await expect(page.getByRole("textbox", { name: "台账名称" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "保存草稿" })).toHaveCount(0);
+  directoryFailure = 403;
+  await page.getByRole("button", { name: "重新载入台账列表" }).click();
+  await expect(page.getByRole("alert")).toContainText("没有执行此配置操作的权限");
+  await expect(page.getByRole("button", { name: /采购申请/ })).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: "台账名称" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "保存草稿" })).toHaveCount(0);
+  directoryFailure = 0;
+  await page.getByRole("button", { name: "重新载入台账列表" }).click();
   await expect(page.getByRole("textbox", { name: "台账名称" })).toHaveValue("回退后继续编辑");
+  expect(saveAttempts).toHaveLength(writesBeforeDenial);
 
   loseNextSaveResponse = true;
   await page.getByRole("button", { name: "保存草稿" }).click();

@@ -1,14 +1,14 @@
 import { randomUuid } from "../../domain/randomUuid";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { LedgerConfigRouteScope } from "../../routing/ledgerConfigRouteScope";
 import { WorkbenchConfirmDialog } from "../../components/WorkbenchConfirmDialog";
 import { useUnsavedGuard } from "../../components/useUnsavedGuard";
 import { createHttpLedgerConfig } from "./model";
 import { LedgerViewPreview } from "./LedgerViewPreview";
 import { defaultWorkflow, LedgerWorkflowEditor } from "./LedgerWorkflowEditor";
-import { LedgerViewOrder } from "./LedgerViewOrder";
+import { LedgerViewOrder, configurationViews, fieldDisplayName } from "./LedgerViewOrder";
 import { ApiError, createHttpClient } from "../../api/httpClient";
 import type {
   ConfigurationSnapshot,
@@ -32,8 +32,16 @@ const fieldTypes = {
   boolean: "是/否",
 };
 
+// These are already loaded for editing. Keep the comparison dependency one-way.
+const previewParts = {
+  viewOptions: configurationViews,
+  displayName: fieldDisplayName,
+  fieldTypes,
+  WorkflowEditor: LedgerWorkflowEditor,
+};
+
 type SwitchDraft =
-  | { kind: "select"; item: ConfigurationSummary }
+  | { kind: "select"; key: string }
   | { kind: "create"; source: ConfigurationSnapshot | null }
   | { kind: "restore"; version: number };
 
@@ -45,103 +53,32 @@ type Operation = {
   send: () => Promise<ConfigurationSnapshot>;
 };
 
-const orderedViews = [
-  { property: "listFields", label: "列表字段顺序" },
-  { property: "queryFields", label: "查询字段顺序" },
-] as const;
-
-function ConfigurationOrder({ definition }: { definition: LedgerConfiguration }) {
-  return (
-    <>
-      {orderedViews.map(({ property, label }) => (
-        <div className="config-order" key={property}>
-          <p>{label}</p>
-          {definition[property].length ? (
-            <ol aria-label={label}>
-              {definition[property].map((key, index) => {
-                const field = definition.fields.find((candidate) => candidate.key === key);
-                return <li key={index}>{field?.label ? `${field.label}（${key}）` : key}</li>;
-              })}
-            </ol>
-          ) : <p>无</p>}
-        </div>
-      ))}
-    </>
-  );
-}
-
-function ConfigurationPreview({
-  definition,
-}: {
-  definition: LedgerConfiguration;
-}) {
-  return (
-    <div className="config-preview">
-      <p>{definition.name || "未命名台账"}</p>
-      <table>
-        <thead>
-          <tr>
-            <th>字段</th>
-            <th>类型</th>
-            <th>必填</th>
-            <th>列表</th>
-            <th>查询</th>
-          </tr>
-        </thead>
-        <tbody>
-          {definition.fields.map((field, index) => (
-            <tr key={index}>
-              <td>
-                {field.label || "未命名字段"}
-                <small>{field.key}</small>
-              </td>
-              <td>{fieldTypes[field.type]}</td>
-              <td>{field.required ? "是" : "否"}</td>
-              <td>
-                {definition.listFields.includes(field.key) ? "显示" : "隐藏"}
-              </td>
-              <td>
-                {definition.queryFields.includes(field.key) ? "允许" : "关闭"}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <ConfigurationOrder definition={definition} />
-      {definition.workflow ? (
-        <details>
-          <summary>查看流程图</summary>
-          <LedgerWorkflowEditor workflow={definition.workflow} disabled />
-        </details>
-      ) : <p>此版本未保存流程。</p>}
-    </div>
-  );
-}
-
-export function LedgerConfigPage({
-  adapter,
-  canManage,
-  canPublish,
-  onUnauthenticated,
-  active = true,
-}: {
+type LedgerConfigProps = {
   adapter: LedgerConfigAdapter;
   active?: boolean;
   canManage: boolean;
   canPublish: boolean;
   onUnauthenticated: () => void;
-}) {
-  const [items, setItems] = useState<ConfigurationSummary[]>([]);
+};
+
+export function LedgerConfigPage(props: LedgerConfigProps) {
+  const [scope, setScope] = useState(() => ({ adapter: props.adapter, generation: 0 }));
+  if (scope.adapter !== props.adapter) {
+    setScope({ adapter: props.adapter, generation: scope.generation + 1 });
+    return null;
+  }
+  return <LedgerConfigSession key={scope.generation} {...props} />;
+}
+
+function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated, active = true }: LedgerConfigProps) {
   const [key, setKey] = useState("");
   const [snapshot, setSnapshot] = useState<ConfigurationSnapshot | null>(null);
   const [workflowEpoch, setWorkflowEpoch] = useState(0);
   const [draft, setDraft] = useState<LedgerConfiguration>(empty);
   const [history, setHistory] = useState<ConfigurationSnapshot[]>([]);
   const [compared, setCompared] = useState<ConfigurationSnapshot | null>(null);
+  const [Comparison, setComparison] = useState<typeof import("./LedgerConfigComparison").default | false>();
   const [copySource, setCopySource] = useState<ConfigurationSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadAttempt, setLoadAttempt] = useState(0);
-  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -149,7 +86,6 @@ export function LedgerConfigPage({
   const runningOperation = useRef(false);
   const [recovery, setRecovery] = useState<Operation | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<SwitchDraft | null>(null);
-  useEffect(() => { setPendingSwitch(null); }, [adapter, active]);
   const dirty = snapshot
     ? JSON.stringify(draft) !== JSON.stringify(snapshot.definition)
     : Boolean(key || draft.name || draft.fields.length || draft.workflow);
@@ -176,42 +112,71 @@ export function LedgerConfigPage({
       setError("配置未通过校验，请检查字段标识、名称、列表和查询字段及流程配置。");
     else setError("操作未确认成功，请稍后重试。");
   }
-  useEffect(() => {
+  // The directory is a single active read, scoped by the remounted adapter.
+  // Null means pending, a number is failure, and an array is the current directory.
+  const [directory, setDirectory] = useState<ConfigurationSummary[] | number | null>(null);
+  const [readAttempt, retryDirectory] = useState(0);
+  const readScope = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    setDirectory(null);
+    setPendingSwitch(null);
+    // A tab activation retires reads only. In-flight writes keep their guard
+    // and may still be reconciled with their original frozen request.
+    if (!runningOperation.current) setBusy(false);
+    if (!active) return;
     const controller = new AbortController();
-    const mine = ++lifetime.current;
-    setLoading(true);
-    setLoadFailed(false);
-    setError("");
-    adapter
-      .list(controller.signal)
-      .then((next) => {
-        if (mine === lifetime.current) setItems(next);
-      })
-      .catch((cause) => {
-        if (!controller.signal.aborted && mine === lifetime.current) {
-          setLoadFailed(true);
-          failed(cause);
-        }
-      })
-      .finally(() => {
-        if (mine === lifetime.current) setLoading(false);
-      });
-    return () => {
-      controller.abort();
-      lifetime.current += 1;
-    };
-  }, [adapter, loadAttempt]); // The adapter is recreated at the identity boundary.
+    const { signal } = controller;
+    readScope.current = controller;
+    void (async () => adapter.list(signal))()
+      .catch(cause => cause instanceof ApiError ? cause.status : 0)
+      .then(result => { if (!signal.aborted) setDirectory(result); });
+    return () => controller.abort();
+  }, [active, adapter, readAttempt]);
+  const loading = active && directory === null;
+  const items = active && Array.isArray(directory) ? directory : null;
+  const loadStatus = typeof directory === "number" ? directory : null;
+  const origin = snapshot ?? copySource;
+  const inDirectory = (target: string) => items?.some(item => item.key === target);
+  const missing = !!items && !!origin && !inDirectory(origin.key);
+  const unavailable = !items || missing;
+  const hideDraft = loadStatus !== null || unavailable && !!origin;
+  const listError = loadStatus === null ? "" : loadStatus === 401 ? "登录已失效，请重新登录。"
+    : loadStatus === 403 ? "你没有执行此配置操作的权限。" : "无法读取台账配置。";
+  useEffect(() => {
+    if (!missing || runningOperation.current) return;
+    // Drop stale details and any frozen retry, before a new render exposes controls.
+    lifetime.current += 1;
+    setBusy(false);
+    setPendingSwitch(null);
+    setRecovery(null);
+    create(null);
+  }, [missing, busy]);
+  useEffect(() => {
+    if (active && loadStatus === 401) onUnauthenticated();
+  }, [active, loadStatus, onUnauthenticated]);
+  useEffect(() => () => { lifetime.current += 1; }, []);
 
   function switchDraft(target: SwitchDraft, confirmed = false) {
-    if (!active || locked || runningOperation.current || (target.kind !== "select" && !canManage)) return;
+    if (unavailable || locked || runningOperation.current || (target.kind !== "select" && !canManage)) return;
+    if (target.kind === "select" && !inDirectory(target.key)) return;
     if (dirty && !confirmed) {
       setPendingSwitch((current) => current ?? target);
     } else if (target.kind === "select") {
-      void select(target.item);
+      void select(target.key);
     } else if (target.kind === "create") {
       create(target.source);
     } else {
       mutate("restore", target.version);
+    }
+  }
+  function compare(entry: ConfigurationSnapshot) {
+    setCompared(entry);
+    if (!Comparison) {
+      setComparison(undefined);
+      void import("./LedgerConfigComparison").then(
+        ({ default: View }) => setComparison(() => View),
+        () => setComparison(false),
+      );
     }
   }
   function showSnapshot(next: ConfigurationSnapshot) {
@@ -221,29 +186,39 @@ export function LedgerConfigPage({
     setCompared(null);
     setCopySource(null);
   }
-  function updateDirectory(next: ConfigurationSnapshot) {
-    setItems((current) => [
+  function updateDirectory(next: ConfigurationSnapshot, writeScope: AbortController | null) {
+    const scope = readScope.current;
+    if (!scope || scope.signal.aborted) return;
+    // A list started on return may describe the instant before the write.
+    if (scope !== writeScope) {
+      scope.abort();
+      setDirectory(null);
+      retryDirectory(value => value + 1);
+      return;
+    }
+    setDirectory(current => Array.isArray(current) ? [
       { ...next, latestVersion: next.version },
-      ...current.filter((item) => item.key !== next.key),
-    ]);
+      ...current.filter(item => item.key !== next.key),
+    ] : current);
   }
-  async function select(item: ConfigurationSummary) {
-    const mine = lifetime.current;
+  async function select(selectedKey: string) {
+    const signal = readScope.current?.signal;
+    if (!signal || signal.aborted) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const versions = await adapter.versions(item.key);
-      if (mine !== lifetime.current) return;
+      const versions = await adapter.versions(selectedKey, signal);
+      if (signal.aborted) return;
       const latest = versions[0];
       if (!latest) throw new Error("Empty configuration history");
-      setKey(item.key);
+      setKey(selectedKey);
       showSnapshot(latest);
       setHistory(versions);
     } catch (cause) {
-      if (mine === lifetime.current) failed(cause);
+      if (!signal.aborted) failed(cause);
     } finally {
-      if (mine === lifetime.current) setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
   function create(source: ConfigurationSnapshot | null) {
@@ -257,22 +232,18 @@ export function LedgerConfigPage({
     setError("");
     setNotice("");
   }
-  function updateField(index: number, patch: Partial<LedgerField>) {
-    setDraft((current) => {
-      const previous = current.fields[index]!;
-      const fields = current.fields.map((field, position) =>
-        position === index ? { ...field, ...patch } : field,
-      );
-      const rename = (keys: string[]) =>
-        keys.map((value) =>
-          value === previous.key && patch.key !== undefined ? patch.key : value,
-        );
-      return {
-        ...current,
-        fields,
-        listFields: rename(current.listFields),
-        queryFields: rename(current.queryFields),
-      };
+  function updateField(index: number, patch: Partial<LedgerField> | null) {
+    setDraft(current => {
+      const fields = [...current.fields];
+      const previous = fields[index]!;
+      if (patch) fields[index] = { ...previous, ...patch };
+      else fields.splice(index, 1);
+      const next = { ...current, fields };
+      for (const { property } of configurationViews) {
+        if (!patch) next[property] = current[property].filter(key => key !== previous.key);
+        else if (patch.key !== undefined) next[property] = current[property].map(key => key === previous.key ? patch.key! : key);
+      }
+      return next;
     });
   }
   function toggleView(property: "listFields" | "queryFields", field: string) {
@@ -286,12 +257,12 @@ export function LedgerConfigPage({
   function mutate(action: Operation["action"], sourceVersion?: number) {
     const target = key.trim();
     if (
-      locked || runningOperation.current ||
+      unavailable || locked || runningOperation.current ||
       !(action === "publish" ? canPublish : canManage) ||
       !target ||
       (action === "publish" && (dirty || !snapshot))
     ) return;
-    if (copySource && (target === copySource.key || items.some((item) => item.key === target))) {
+    if (copySource && (target === copySource.key || inDirectory(target))) {
       setError(target === copySource.key ? "新台账必须使用与来源不同的标识。" : "新台账标识已存在，请使用其他标识。");
       return;
     }
@@ -312,8 +283,9 @@ export function LedgerConfigPage({
 
   async function runOperation(operation: Operation) {
     const { action, key: operationKey, version, sourceVersion } = operation;
-    if (busy || runningOperation.current || !(action === "publish" ? canPublish : canManage)) return;
+    if (unavailable || busy || runningOperation.current || !(action === "publish" ? canPublish : canManage)) return;
     const mine = lifetime.current;
+    const writeScope = readScope.current;
     runningOperation.current = true;
     setBusy(true);
     setError("");
@@ -338,7 +310,7 @@ export function LedgerConfigPage({
         }
         showSnapshot(latest);
         setHistory(versions);
-        updateDirectory(latest);
+        updateDirectory(latest, writeScope);
         setNotice(`版本 ${version} 已发布；已载入最新草稿版本 ${latest.version}。`);
         return;
       }
@@ -353,7 +325,7 @@ export function LedgerConfigPage({
             }))
           : [next, ...current],
       );
-      updateDirectory(next);
+      updateDirectory(next, writeScope);
       setNotice(
         action === "publish"
           ? `已发布版本 ${next.version}。`
@@ -384,7 +356,7 @@ export function LedgerConfigPage({
   }
   return (
     <section className="config-page">
-      {active && pendingSwitch && <WorkbenchConfirmDialog
+      {!unavailable && pendingSwitch && <WorkbenchConfirmDialog
         title="放弃未保存的修改？"
         description={pendingSwitch.kind === "restore"
           ? "恢复历史版本会替换未保存的修改，并创建新草稿，不会直接发布。"
@@ -398,40 +370,39 @@ export function LedgerConfigPage({
       />}
       <div className="page-heading">
         <h1>台账配置</h1>
-        {canManage && (
+        {canManage && !hideDraft && (
           <Button
             label="新建台账"
             variant="secondary"
-            isDisabled={locked}
+            isDisabled={locked || unavailable}
             onClick={() => switchDraft({ kind: "create", source: null })}
           />
         )}
       </div>
       {loading && <p role="status">正在载入配置…</p>}
-      {error && <p role="alert">{error}</p>}
-      {loadFailed && (
+      {(listError || (!hideDraft && error)) && <p role="alert">{listError || error}</p>}
+      {loadStatus !== null && loadStatus !== 401 && (
         <Button
           label="重新载入台账列表"
-          isDisabled={locked}
-
+          isDisabled={busy}
           variant="secondary"
-          onClick={() => setLoadAttempt((value) => value + 1)}
+          onClick={() => retryDirectory(value => value + 1)}
         />
       )}
-      {notice && <p role="status">{notice}</p>}
-      {copySource && <p role="status">已从台账 {copySource.definition.name}（{copySource.key}）的版本 {copySource.version} 复制配置，请用新标识保存草稿。</p>}
-      <div className="config-layout">
+      {!hideDraft && notice && <p role="status">{notice}</p>}
+      {!hideDraft && copySource && <p role="status">已从台账 {copySource.definition.name}（{copySource.key}）的版本 {copySource.version} 复制配置，请用新标识保存草稿。</p>}
+      {!hideDraft && <div className="config-layout">
         <nav aria-label="已配置台账" className="config-list">
-          {items.length === 0 && !loading && !loadFailed && (
+          {items?.length === 0 && (
             <p>暂无台账配置。</p>
           )}
-          {items.map((item) => (
+          {items?.map((item) => (
             <button
               key={item.key}
               type="button"
               disabled={locked}
               aria-current={snapshot?.key === item.key ? "true" : undefined}
-              onClick={() => switchDraft({ kind: "select", item })}
+              onClick={() => switchDraft({ kind: "select", key: item.key })}
             >
               {item.definition.name || item.key}
               <small>
@@ -474,24 +445,12 @@ export function LedgerConfigPage({
             {draft.fields.map((field, index) => (
               <fieldset key={index} className="config-field">
                 <legend>字段 {index + 1}</legend>
-                <label>
-                  字段标识
-                  <input
-                    value={field.key}
-                    onChange={(event) =>
-                      updateField(index, { key: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  字段名称
-                  <input
-                    value={field.label}
-                    onChange={(event) =>
-                      updateField(index, { label: event.target.value })
-                    }
-                  />
-                </label>
+                {(["key", "label"] as const).map(property => (
+                  <label key={property}>
+                    {property === "key" ? "字段标识" : "字段名称"}
+                    <input value={field[property]} onChange={event => updateField(index, { [property]: event.target.value })} />
+                  </label>
+                ))}
                 <label>
                   字段类型
                   <select
@@ -517,36 +476,20 @@ export function LedgerConfigPage({
                     updateField(index, { required: !field.required })
                   }
                 />
-                <CheckboxInput
-                  label="列表显示"
-                  value={draft.listFields.includes(field.key)}
-                  isDisabled={!canManage || locked || !field.key}
-                  onChange={() => toggleView("listFields", field.key)}
-                />
-                <CheckboxInput
-                  label="允许查询"
-                  value={draft.queryFields.includes(field.key)}
-                  isDisabled={!canManage || locked || !field.key}
-                  onChange={() => toggleView("queryFields", field.key)}
-                />
+                {configurationViews.map(({ property, option }) => (
+                  <CheckboxInput
+                    key={property}
+                    label={option}
+                    value={draft[property].includes(field.key)}
+                    isDisabled={!canManage || locked || !field.key}
+                    onChange={() => toggleView(property, field.key)}
+                  />
+                ))}
                 <Button
                   label={`移除字段 ${index + 1}`}
                   variant="secondary"
                   isDisabled={!canManage || locked}
-                  onClick={() =>
-                    setDraft((current) => ({
-                      ...current,
-                      fields: current.fields.filter(
-                        (_, position) => position !== index,
-                      ),
-                      listFields: current.listFields.filter(
-                        (value) => value !== field.key,
-                      ),
-                      queryFields: current.queryFields.filter(
-                        (value) => value !== field.key,
-                      ),
-                    }))
-                  }
+                  onClick={() => updateField(index, null)}
                 />
               </fieldset>
             ))}
@@ -636,7 +579,7 @@ export function LedgerConfigPage({
                       label={`比较版本 ${entry.version}`}
                       variant="secondary"
                       isDisabled={locked}
-                      onClick={() => setCompared(entry)}
+                      onClick={() => compare(entry)}
                     />
                     {canManage && <Button label={`复制版本 ${entry.version}为新台账`} variant="secondary" isDisabled={locked} onClick={() => switchDraft({ kind: "create", source: entry })} />}
                     {canManage && (
@@ -652,32 +595,14 @@ export function LedgerConfigPage({
               </ul>
             </section>
           )}
-          {compared && (
-            <section aria-label="版本比较">
-              <h2>版本 {compared.version} 与当前草稿的差异</h2>
-              <p>
-                {JSON.stringify(compared.definition) === JSON.stringify(draft)
-                  ? "配置内容相同。"
-                  : "配置内容不同，可核对下方两份配置。"}
-              </p>
-              {orderedViews.map(({ property, label }) =>
-                JSON.stringify(compared.definition[property]) !== JSON.stringify(draft[property])
-                  ? <p key={property}>{label}已变化。</p> : null,
-              )}
-              <div className="config-comparison">
-                <div>
-                  <h3>历史版本 {compared.version}</h3>
-                  <ConfigurationPreview definition={compared.definition} />
-                </div>
-                <div>
-                  <h3>当前草稿</h3>
-                  <ConfigurationPreview definition={draft} />
-                </div>
-              </div>
-            </section>
-          )}
+          <span role="status">
+            {compared && Comparison === undefined && "正在加载版本比较…"}
+          </span>
+          {compared && (Comparison
+            ? <Comparison compared={compared} draft={draft} parts={previewParts} />
+            : Comparison === false && <p role="alert">版本比较加载失败。可再次比较，或处理未保存修改后刷新页面。</p>)}
         </div>
-      </div>
+      </div>}
     </section>
   );
 }
