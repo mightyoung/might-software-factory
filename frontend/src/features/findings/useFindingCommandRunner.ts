@@ -1,5 +1,3 @@
-import { createWorkspaceQueryClient } from "../../api/workspaceQueryClient";
-import { useForm } from "react-hook-form";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   FindingCommandError,
@@ -10,21 +8,21 @@ import {
 } from "../../adapters/findingCommands";
 import { newIdempotencyKey } from "../../adapters/findingSubmit";
 import { findingStateLabels, type FindingRecord } from "../../domain/finding";
-import { parseCommandInput, validateDispatchInput, type CommandInput } from "./commandInput";
+import { codePointLength, hasVisibleCharacter } from "../../domain/findingDraft";
 
 import {
   ACTIONS,
   EMPTY_DISPATCH,
   REFRESH_ON,
+  REASON_MAX,
   reviewActions,
+  validateDispatchInput,
   type ActionDef,
-  type CommandInputErrors,
   type DispatchErrors,
   type DispatchValues,
 } from "./commandActions";
 interface Options { finding: FindingRecord; adapter: FindingCommandAdapter; onChanged: () => void; onUnauthenticated?: () => void; onForbidden?: () => void; readBlocked?: boolean; refreshing?: boolean; }
 export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthenticated,onForbidden,readBlocked=false,refreshing=false}:Options) {
-  const [historyClient] = useState(createWorkspaceQueryClient);
   const [history, setHistory] = useState<ReviewHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(Boolean(adapter.history));
   const [historyFailure, setHistoryFailure] = useState(false);
@@ -37,9 +35,10 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   const canSearchCandidates = Boolean(adapter.searchDispatchCandidates);
   const unavailable = finding.state === "SAFETY_DISPATCH_PENDING" ? (canSearchCandidates ? [] : [{ label: "分派整改", reason: "当前连接没有派单候选查询能力。" }]) : [];
   const [activeId, setActiveId] = useState<string | null>(null);
-  const { watch, setValue, getValues, reset } = useForm<CommandInput & { dispatch: DispatchValues }>({ defaultValues: { reason: "", grade: "", dispatch: EMPTY_DISPATCH } });
-  const { reason, grade, dispatch } = watch();
-  const [errors, setErrors] = useState<CommandInputErrors>({});
+  const [reason, setReason] = useState("");
+  const [grade, setGrade] = useState<"" | "GENERAL" | "MAJOR">("");
+  const [errors, setErrors] = useState<{ reason?: string; grade?: string }>({});
+  const [dispatch, setDispatch] = useState<DispatchValues>(EMPTY_DISPATCH);
   const [dispatchErrors, setDispatchErrors] = useState<DispatchErrors>({});
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<FindingCommandFailureKind | null>(null);
@@ -59,25 +58,19 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
 
   useEffect(() => {
     if (!adapter.history) return;
-    const queryKey = ["finding-review-history", finding.id, finding.version, ++historyRequest.current];
-    let current = true;
+    const abort = new AbortController();
+    historyRequest.current += 1;
     setHistoryLoading(true);
     setHistoryFailure(false);
-    historyClient.fetchQuery({
-      queryKey,
-      queryFn: ({ signal }) => adapter.history!(finding.id, { signal }),
-    }).then(value => {
-      if (current) setHistory(value);
+    adapter.history(finding.id, { signal: abort.signal }).then(value => {
+      if (!abort.signal.aborted) setHistory(value);
     }).catch(error => {
-      if (!current) return;
+      if (abort.signal.aborted) return;
       setHistoryFailure(true);
       if (error instanceof FindingCommandError && ["unauthenticated", "forbidden"].includes(error.kind)) clearProtectedState(error.kind);
-    }).finally(() => { if (current) setHistoryLoading(false); });
-    return () => {
-      current = false;
-      void historyClient.cancelQueries({ queryKey, exact: true });
-    };
-  }, [adapter, finding.id, finding.version, historyClient, refresh]);
+    }).finally(() => { if (!abort.signal.aborted) setHistoryLoading(false); });
+    return () => abort.abort();
+  }, [adapter, finding.id, finding.version, refresh]);
 
   const uncertain = failure === "unavailable" && attempt.current !== null;
   const active = uncertain ? draftAction : actions.find((action) => action.id === activeId) ?? draftAction;
@@ -88,7 +81,9 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
     attempt.current = null;
     setActiveId(null);
     setDraftAction(null);
-    reset();
+    setReason("");
+    setGrade("");
+    setDispatch(EMPTY_DISPATCH);
     setHistory(null);
     if (kind === "unauthenticated") onUnauthenticated?.();
     else onForbidden?.();
@@ -113,7 +108,9 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
     if (uncertain) return;
     setActiveId(id);
     setDraftAction(actions.find(action => action.id === id) ?? null);
-    reset();
+    setReason("");
+    setGrade("");
+    setDispatch(EMPTY_DISPATCH);
     setDispatchErrors({});
     setErrors({});
     setFailure(null);
@@ -124,15 +121,20 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!active || pending || refreshing || version === undefined || !canSubmit) return;
-    const input = getValues();
-    const parsed = uncertain ? null : parseCommandInput(active, input);
-    const dispatchFound = active.dispatch && !uncertain ? validateDispatchInput(input.dispatch) : {};
-    setErrors(parsed && !parsed.success ? parsed.errors : {});
+    const found: typeof errors = {};
+    if (active.reason && !uncertain) {
+      if ((active.cycleText ? reason.length : codePointLength(reason)) > REASON_MAX) found.reason = `不能超过 ${REASON_MAX} 个字`;
+      else if (active.cycleText && /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(reason)) found.reason = "请检查文字内容";
+      else if (active.reason === "required" && !hasVisibleCharacter(reason)) found.reason = "请填写意见";
+    }
+    if (!uncertain && active.grade && !grade) found.grade = "请选择隐患等级";
+    const dispatchFound = active.dispatch && !uncertain ? validateDispatchInput(dispatch) : {};
+    setErrors(found);
     setDispatchErrors(dispatchFound);
     setFailure(null);
-    if (Object.keys(dispatchFound).length > 0 || (parsed && !parsed.success)) return;
+    if (Object.keys(found).length > 0 || Object.keys(dispatchFound).length > 0) return;
 
-    const command = parsed ? active.build({ ...parsed.input, dispatch: input.dispatch }) : attempt.current!.command;
+    const command = uncertain ? attempt.current!.command : active.build({ reason: active.cycleText ? reason : reason.trim(), grade: grade || "GENERAL", dispatch });
     const commandVersion = uncertain ? attempt.current!.version : version;
     const payload = JSON.stringify([finding.id, commandVersion, command]);
     if (attempt.current?.payload !== payload) attempt.current = { payload, key: newIdempotencyKey(), command, version: commandVersion };
@@ -145,7 +147,8 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
       setDone(`已完成“${active.label}”，当前状态：${findingStateLabels[result.state]}。`);
       setActiveId(null);
       setDraftAction(null);
-      reset();
+      setReason("");
+      setDispatch(EMPTY_DISPATCH);
       attempt.current = null;
       setRefresh(value => value + 1);
       onChanged();
@@ -166,5 +169,5 @@ export function useFindingCommandRunner({finding,adapter,onChanged,onUnauthentic
   }
 
 
-  return { history,historyLoading,historyFailure,refreshHistory:()=>setRefresh(value=>value+1),pagePending,loadMore,actions,unavailable,active,activeId,uncertain,canSubmit,version,open,cancel:()=>{setActiveId(null);setDraftAction(null);},reason,setReason:(value:string)=>setValue("reason",value),grade,setGrade:(value:string)=>setValue("grade",value),errors,dispatch,setDispatch:(values:DispatchValues)=>setValue("dispatch",values),dispatchErrors,pending,failure,done,submit };
+  return { history,historyLoading,historyFailure,refreshHistory:()=>setRefresh(value=>value+1),pagePending,loadMore,actions,unavailable,active,activeId,uncertain,canSubmit,version,open,cancel:()=>{setActiveId(null);setDraftAction(null);},reason,setReason,grade,setGrade,errors,dispatch,setDispatch,dispatchErrors,pending,failure,done,submit };
 }

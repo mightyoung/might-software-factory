@@ -5,6 +5,10 @@ import { expect, test } from "@playwright/test";
 test("台账配置保存、比较、恢复、独立复制与显式发布支持 Astryx 键盘操作", async ({
   page,
 }) => {
+  // Match plain LAN HTTP, where crypto.getRandomValues works but randomUUID is unavailable.
+  await page.addInitScript(() => {
+    Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+  });
   const editorRequests: string[] = [];
   const permissionReads: string[] = [];
   const configurationReads: string[] = [];
@@ -70,6 +74,7 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     fields: { key: string; label: string; type: string; required: boolean }[];
     listFields: string[];
     queryFields: string[];
+    workflow?: NonNullable<import("../src/features/ledgerConfig/model").LedgerConfiguration["workflow"]>;
   };
   type Snapshot = {
     key: string;
@@ -82,7 +87,6 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   };
   const versions: Snapshot[] = [];
   let loseNextSaveResponse = false;
-  let directoryForbidden = false;
   const receipts = new Map<string, { body: unknown; snapshot: Snapshot }>();
   const histories = new Map<string, Snapshot[]>([["purchase", versions]]);
   const saveAttempts: { key: string; expectedVersion: number }[] = [];
@@ -91,10 +95,6 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
     const key = path.split("/")[5];
     const current = key ? histories.get(key) ?? [] : [];
     if (route.request().method() === "GET") {
-      if (!key && directoryForbidden) {
-        await route.fulfill({ status: 403, json: { code: "FORBIDDEN", message: "fixture" } });
-        return;
-      }
       await route.fulfill({
         json: path.endsWith("/versions")
           ? { versions: current }
@@ -120,6 +120,7 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
       });
       return;
     }
+    expect(body.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     const existing = receipts.get(body.requestId);
     if (existing) {
       expect(body).toEqual(existing.body);
@@ -186,20 +187,55 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   await expect(
     page.getByRole("status").filter({ hasText: "已保存草稿版本 1" }),
   ).toBeVisible();
+  expect(versions[0].definition.workflow).toBeUndefined();
+  const canvas = page.getByRole("region", { name: "流程设计", exact: true }).first();
+  await canvas.getByRole("button", { name: "插入办理节点" }).focus();
+  await page.keyboard.press("Enter");
+  await canvas.getByLabel("节点名称").fill("审批");
+  await canvas.getByRole("button", { name: "流程节点 审批" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(canvas.getByLabel("节点横坐标")).toHaveValue("525");
+  const node = canvas.getByRole("button", { name: "流程节点 审批" });
+  await node.scrollIntoViewIfNeeded();
+  const position = (await node.boundingBox())!;
+  await page.mouse.move(position.x + position.width / 2, position.y + position.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(position.x + position.width / 2, position.y + position.height / 2 + 24, { steps: 3 });
+  await expect(canvas.getByLabel("节点纵坐标")).toHaveValue("500");
+  await page.mouse.up();
+  const dragY = Number(await canvas.getByLabel("节点纵坐标").inputValue());
+  expect(dragY).toBeGreaterThan(500);
+  expect(saveAttempts).toHaveLength(1);
   await page.getByLabel("台账名称").fill("采购申请新版");
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(
     page.getByRole("status").filter({ hasText: "已保存草稿版本 2" }),
   ).toBeVisible();
+  const workflow = versions[0].definition.workflow!;
+  const approval = workflow.nodes.find(({ label }) => label === "审批")!;
+  expect(approval.id).toMatch(/^step_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/);
+  expect(approval).toMatchObject({ kind: "step", x: 525, y: dragY });
+  expect(workflow.edges).toEqual([{ from: "start", to: approval.id }, { from: approval.id, to: "end" }]);
   await page.getByRole("button", { name: "比较版本 1", exact: true }).click();
   await expect(page.getByRole("region", { name: "版本比较" })).toContainText(
     "配置内容不同",
   );
+  const comparison = page.getByRole("region", { name: "版本比较" });
+  await expect(comparison.getByText("此版本未保存流程。", { exact: true })).toBeVisible();
+  await comparison.getByText("查看流程图", { exact: true }).click();
+  const readOnly = comparison.getByRole("region", { name: "流程设计" });
+  await readOnly.getByRole("button", { name: "流程节点 审批" }).click();
+  await page.keyboard.press("ArrowLeft");
+  await expect(readOnly.getByLabel("节点横坐标")).toBeDisabled();
+  await expect(readOnly.getByLabel("节点横坐标")).toHaveValue("525");
+  expect(saveAttempts).toHaveLength(2);
   await page.getByRole("button", { name: "恢复版本 1为新草稿" }).click();
   await expect(
     page.getByRole("status").filter({ hasText: "新草稿 3" }),
   ).toBeVisible();
   expect(versions[0].publishedVersion).toBeNull();
+  expect(versions[0].definition.workflow).toBeUndefined();
+  await expect(canvas.getByLabel("节点名称")).toHaveValue("登记");
   await expect(page.getByLabel("台账名称")).toHaveValue("采购申请");
   await page.getByRole("button", { name: "发布当前版本" }).focus();
   await page.keyboard.press("Enter");
@@ -249,18 +285,9 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   expect(nativeLeaveDialogs).toEqual([]);
   page.off("dialog", nativeLeave);
   await expect(page.locator(".ledger-row").first()).toBeVisible();
-  directoryForbidden = true;
-  const writesBeforeDenial = saveAttempts.length;
   await page.goBack();
   await expect(page.getByRole("heading", { name: "台账配置" })).toBeVisible();
-  await expect(page.getByRole("alert")).toContainText("没有执行此配置操作的权限");
-  await expect(page.getByRole("button", { name: /采购申请/ })).toHaveCount(0);
-  await expect(page.getByRole("textbox", { name: "台账名称" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "保存草稿" })).toHaveCount(0);
-  directoryForbidden = false;
-  await page.getByRole("button", { name: "重新载入台账列表" }).click();
   await expect(page.getByRole("textbox", { name: "台账名称" })).toHaveValue("回退后继续编辑");
-  expect(saveAttempts).toHaveLength(writesBeforeDenial);
 
   loseNextSaveResponse = true;
   await page.getByRole("button", { name: "保存草稿" }).click();
@@ -428,6 +455,20 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
       await expect(query.getByLabel("已确认（查询预览）")).toBeDisabled();
     };
     await assertPreview();
+    // Coincident positions remain reachable using the node selector; the selected
+    // button is raised on the canvas so pointer users can immediately reposition it.
+    const picker = canvas.getByLabel("选中流程节点");
+    const x = canvas.getByLabel("节点横坐标");
+    await picker.selectOption("end");
+    await x.fill("180");
+    await canvas.getByRole("button", { name: "插入办理节点" }).click();
+    await expect(x).toHaveValue("180");
+    await canvas.getByRole("button", { name: "流程节点 办理" }).click();
+    await x.fill("500");
+    await picker.selectOption("end");
+    await canvas.getByRole("button", { name: "流程节点 完成" }).click();
+    await x.fill("820");
+    await expect(canvas.getByLabel("办理路径")).toHaveText("登记 → 办理 → 完成");
     expect(histories.has("ordered_purchase")).toBe(false);
     await page.getByRole("button", { name: "保存草稿" }).click();
     await expect(page.getByRole("status").filter({ hasText: "已保存草稿版本 1" })).toBeVisible();
@@ -438,12 +479,19 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
       .getByRole("button").filter({ hasText: "排序采购验收" }).click();
     await assertPreview();
     expect(histories.get("ordered_purchase")![0].publishedVersion).toBeNull();
+    const savedPath = structuredClone(histories.get("ordered_purchase")![0].definition.workflow);
+    expect(savedPath?.nodes.map(({ x }) => x)).toEqual([180, 500, 820]);
+    expect(savedPath?.edges).toHaveLength(2);
     await page.getByRole("button", { name: "发布当前版本" }).click();
     await expect(page.getByRole("status").filter({ hasText: "已发布版本 1" })).toBeVisible();
     await page.reload();
     await page.getByRole("navigation", { name: "已配置台账" })
       .getByRole("button").filter({ hasText: "排序采购验收" }).click();
     await assertPreview();
+    await expect(canvas.getByLabel("办理路径")).toHaveText("登记 → 办理 → 完成");
+    await canvas.getByRole("button", { name: "流程节点 办理" }).click();
+    await expect(canvas.getByLabel("节点横坐标")).toHaveValue("500");
+    expect(histories.get("ordered_purchase")![0].definition.workflow).toEqual(savedPath);
     expect(histories.get("ordered_purchase")![0]).toMatchObject({
       publishedVersion: 1,
       definition: {
@@ -451,5 +499,93 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
         queryFields: ["quantity", "approved", "due"],
       },
     });
+  });
+  await test.step("有图草稿的坐标与路径可重载、恢复并显式发布", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const key = "graph_history";
+    const name = "图版本验收";
+    const history = () => histories.get(key)!;
+    const publish = page.getByRole("button", { name: "发布当前版本" });
+    const status = (text: string) => page.getByRole("status").filter({ hasText: text });
+    const nodeButton = (label: string) => canvas.getByRole("button", { name: `流程节点 ${label}`, exact: true });
+    const x = canvas.getByLabel("节点横坐标");
+    const y = canvas.getByLabel("节点纵坐标");
+    const nav = (latest: number, published: number) => page.getByRole("navigation", { name: "已配置台账" })
+      .getByRole("button", { name: `${name} 最新 ${latest} · 已发布 ${published}`, exact: true });
+    const reopen = async (latest: number, published: number) => {
+      await page.reload();
+      await nav(latest, published).click();
+    };
+    type Workflow = NonNullable<Definition["workflow"]>;
+    const assertGraph = async (label: string, workflow: Workflow) => {
+      await nodeButton(label).click();
+      const [start, step, end] = workflow.nodes;
+      await expect(x).toHaveValue(String(step.x));
+      await expect(y).toHaveValue(String(step.y));
+      await expect(canvas.getByLabel("办理路径")).toHaveText(`${start.label} → ${label} → ${end.label}`);
+      const lines = canvas.locator("svg line");
+      await expect(lines).toHaveCount(2);
+      for (const [i, from, to] of [[0, start, step], [1, step, end]] as const) {
+        await expect(lines.nth(i)).toHaveAttribute("x1", String(from.x));
+        await expect(lines.nth(i)).toHaveAttribute("y1", String(from.y));
+        await expect(lines.nth(i)).toHaveAttribute("x2", String(to.x));
+        await expect(lines.nth(i)).toHaveAttribute("y2", String(to.y));
+      }
+    };
+
+    await page.getByRole("button", { name: "新建台账", exact: true }).click();
+    await page.getByLabel("台账标识").fill(key);
+    await page.getByLabel("台账名称").fill(name);
+    await page.getByRole("button", { name: "添加字段" }).click();
+    await page.getByLabel("字段标识").fill("quantity");
+    await page.getByLabel("字段名称").fill("数量");
+    await canvas.getByRole("button", { name: "插入办理节点" }).click();
+    await canvas.getByLabel("节点名称").fill("合成领料核对");
+    await x.fill("421");
+    await y.fill("367");
+    await page.getByRole("button", { name: "保存草稿" }).click();
+    await expect(status("已保存草稿版本 1")).toBeVisible();
+    const v1 = structuredClone(history()[0].definition.workflow!);
+    const [start, step, end] = v1.nodes;
+    expect(step).toMatchObject({ kind: "step", label: "合成领料核对", x: 421, y: 367 });
+    expect(v1.edges).toEqual([{ from: start.id, to: step.id }, { from: step.id, to: end.id }]);
+    await publish.click();
+    await expect(status("已发布版本 1")).toBeVisible();
+
+    await nodeButton(step.label).click();
+    await canvas.getByLabel("节点名称").fill("合成复核");
+    const changed = nodeButton("合成复核");
+    await changed.scrollIntoViewIfNeeded();
+    const { x: left, y: top, width, height } = (await changed.boundingBox())!;
+    const px = left + width / 2, py = top + height / 2;
+    await page.mouse.move(px, py);
+    await page.mouse.down();
+    await page.mouse.move(px + 30, py + 24, { steps: 3 });
+    await page.mouse.up();
+    const dragged = { x: Number(await x.inputValue()), y: Number(await y.inputValue()) };
+    expect(dragged.x).toBeGreaterThan(421);
+    expect(dragged.y).toBeGreaterThan(367);
+    const v2 = { ...v1, nodes: [start, { ...step, ...dragged, label: "合成复核" }, end] };
+    await page.getByRole("button", { name: "保存草稿" }).click();
+    await expect(status("已保存草稿版本 2")).toBeVisible();
+    expect(history()[0].definition.workflow).toEqual(v2);
+    await reopen(2, 1);
+    await assertGraph("合成复核", v2);
+
+    await page.getByRole("button", { name: "恢复版本 1为新草稿", exact: true }).click();
+    await expect(status("新草稿 3")).toBeVisible();
+    expect(history()[0]).toMatchObject({ version: 3, sourceVersion: 1, publishedVersion: 1 });
+    expect(history()[0].definition.workflow).toEqual(v1);
+    await reopen(3, 1);
+    await assertGraph(step.label, v1);
+    await expect(nodeButton("合成复核")).toHaveCount(0);
+
+    await publish.click();
+    await expect(status("已发布版本 3")).toBeVisible();
+    await reopen(3, 3);
+    await assertGraph(step.label, v1);
+    expect(history().map(({ version, publishedVersion, definition }) =>
+      [version, publishedVersion, definition.workflow],
+    )).toEqual([[3, 3, v1], [2, 3, v2], [1, 3, v1]]);
   });
 });

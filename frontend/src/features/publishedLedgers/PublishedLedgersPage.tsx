@@ -1,10 +1,8 @@
-import { useForm } from "react-hook-form";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { useQuery } from "@tanstack/react-query";
 import { tableFeatures, useTable } from "@tanstack/react-table";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { PublishedLedgerRouteScope } from "../../routing/publishedLedgerRouteScope";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { WorkbenchConfirmDialog } from "../../components/WorkbenchConfirmDialog";
 import { useUnsavedGuard } from "../../components/useUnsavedGuard";
 import { unknownOutcome } from "../toolLoans/model";
@@ -25,10 +23,11 @@ import "./published-ledgers.css";
 type Editor = {
   detail: RecordDetail | null;
   definition: LedgerConfiguration;
+  values: Values;
+  organizationId: string;
+  initial: { values: Values; organizationId: string };
   editing: boolean;
 };
-type RowDraft = { values: Values; organizationId: string };
-const EMPTY_ROW: RowDraft = { values: {}, organizationId: "" };
 const display = (value: unknown) =>
   value === null || value === undefined
     ? "—"
@@ -103,18 +102,9 @@ export function PublishedLedgersPage(props: PageProps) {
 function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: PageProps) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
-  const { watch, setValue, reset, getValues } = useForm<RowDraft>({ defaultValues: EMPTY_ROW });
-  const { values, organizationId } = watch();
-  function closeEditor() {
-    setEditor(null);
-    reset(EMPTY_ROW);
-  }
-  function changeValue(key: string, value: Values[string]) {
-    setValue("values", { ...getValues("values"), [key]: value });
-  }
   const [pendingDelete, setPendingDelete] = useState<{ ledger: PublishedLedger; detail: RecordDetail } | null>(null);
   const [pendingDiscard, setPendingDiscard] = useState<{
-    editor: Editor; values: Values; organizationId: string; directory: PublishedLedger[] | undefined; proceed: () => void;
+    editor: Editor; directory: PublishedLedger[] | undefined; opener: Element | null; proceed: () => void;
   } | null>(null);
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [query, setQuery] = useState<Query>({
@@ -126,8 +116,11 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
   const [recordAttempt, setRecordAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [filterError, setFilterError] = useState("");
   const [notice, setNotice] = useState("");
   const recordForm = useRef<HTMLFormElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusAfterConfirmation = useRef<Element | boolean | null>(null);
   const generation = useRef(0);
   const command = useRef<(() => Promise<unknown>) | null>(null);
   const sending = useRef(false);
@@ -136,29 +129,30 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
   const endConfirmation = active && uncertain && !busy && pendingEnd && command.current === pendingEnd;
   useEffect(() => { setPendingEnd(null); }, [active, busy, uncertain]);
   const locked = busy || uncertain;
-  const original = editor?.detail?.record.values;
-  const dirty =
-    !!editor?.editing &&
-    JSON.stringify(values) !== JSON.stringify(original ?? {});
+  const dirty = !!editor?.editing && (
+    editor.organizationId !== editor.initial.organizationId ||
+    JSON.stringify(editor.values) !== JSON.stringify(editor.initial.values)
+  );
   useUnsavedGuard(
     dirty || sending.current || uncertain,
     "当前编辑或操作尚未确认，可在当前标签页返回核对。确定离开吗？",
     active,
   );
-  function failed(cause: unknown) {
+  function failureMessage(cause: unknown) {
     const status = cause instanceof ApiError ? cause.status : 0;
-    if (status === 401) {
-      onUnauthenticated();
-      return;
-    }
+    if (status === 401) return "";
     // Denial of this attempt does not confirm an earlier uncertain result.
     if (status === 403)
-      setError("当前授权不允许此操作，" + (uncertain ? "原结果未确认。" : "请刷新台账核对权限。"));
-    else if (status === 409)
-      setError("记录或台账定义已更新。输入已保留，请重新打开记录核对。");
-    else if (status === 400 || status === 422)
-      setError("请检查必填字段、数值、日期和所属组织。");
-    else setError("操作未确认成功。请重试，写入重试会沿用原请求标识。");
+      return "当前授权不允许此操作，" + (uncertain ? "原结果未确认。" : "请刷新台账核对权限。");
+    if (status === 409)
+      return "记录或台账定义已更新。输入已保留，请重新打开记录核对。";
+    if (status === 400 || status === 422)
+      return "请检查必填字段、数值、日期和所属组织。";
+    return "操作未确认成功。请重试，写入重试会沿用原请求标识。";
+  }
+  function failed(cause: unknown) {
+    if (cause instanceof ApiError && cause.status === 401) onUnauthenticated();
+    else setError(failureMessage(cause));
   }
   // AppShell remounts its children on identity changes. Scope this client to
   // this mounted HTTP page and adapter rather than sharing readable data globally.
@@ -175,9 +169,14 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
     ? pendingDelete : null;
   useEffect(() => { setPendingDelete(null); }, [active, ledger, detail, mayDelete]);
   const discardConfirmation = active && !locked && pendingDiscard?.editor === editor
-    && pendingDiscard.values === values && pendingDiscard.organizationId === organizationId
     && pendingDiscard.directory === directory.data ? pendingDiscard : null;
-  useEffect(() => { setPendingDiscard(null); }, [active, editor, values, organizationId, directory.data, locked]);
+  useEffect(() => { setPendingDiscard(null); }, [active, editor, directory.data, locked]);
+  useEffect(() => {
+    const opener = focusAfterConfirmation.current;
+    focusAfterConfirmation.current = null;
+    if (active && (opener === true || opener && (!opener.isConnected || opener.matches(":disabled,[aria-disabled=true]"))))
+      heading.current?.focus();
+  }, [active, deleteConfirmation, discardConfirmation, endConfirmation]);
   const records = useQuery({
     queryKey: ["published-records", ledger?.key, ledger?.definitionVersion, attempt, recordAttempt, query],
     enabled: !!ledger?.capabilities.read,
@@ -193,24 +192,28 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
       void reads.cancelQueries({ queryKey: ["published-record-detail"] });
     };
   }, [reads, attempt]);
+  const readFailure = directory.error ?? records.error;
+  const readError = readFailure ? failureMessage(readFailure) : "";
   useEffect(() => {
     if (directory.error) setSelectedKey(null);
-    const failure = directory.error ?? records.error;
-    if (failure) failed(failure);
-  }, [directory.error, records.error]);
+    if (readFailure instanceof ApiError && readFailure.status === 401) onUnauthenticated();
+  }, [directory.error, readFailure, onUnauthenticated]);
   function discardThen(proceed: () => void) {
     if (!active || locked || sending.current || deleteConfirmation || discardConfirmation) return;
-    if (dirty && editor) setPendingDiscard({ editor, values, organizationId, directory: directory.data, proceed });
+    if (dirty && editor) setPendingDiscard({ editor, directory: directory.data, opener: document.activeElement, proceed });
     else proceed();
   }
   function confirmDiscard() {
     setPendingDiscard(null);
-    if (!sending.current) discardConfirmation?.proceed();
+    if (!discardConfirmation || sending.current) return;
+    focusAfterConfirmation.current = discardConfirmation.opener;
+    discardConfirmation.proceed();
   }
   function select(next: PublishedLedger) {
     setSelectedKey(next.key);
     setFilters({});
-    closeEditor();
+    setFilterError("");
+    setEditor(null);
     setNotice("");
     setError("");
     setQuery({
@@ -221,7 +224,7 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
   }
   function create() {
     if (!ledger) return;
-    reset({
+    const initial = {
       values: Object.fromEntries(
         ledger.definition.fields
           .filter((field) => field.type === "boolean")
@@ -229,8 +232,8 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
       ),
       organizationId:
         ledger.organizations.length === 1 ? ledger.organizations[0]!.id : "",
-    });
-    setEditor({ detail: null, definition: ledger.definition, editing: true });
+    };
+    setEditor({ detail: null, definition: ledger.definition, ...initial, initial, editing: true });
     setNotice("");
     setError("");
   }
@@ -246,8 +249,14 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
         queryFn: ({ signal }) => adapter.detail(ledger.key, id, signal),
       });
       if (mine === generation.current) {
-        reset({ values: detail.record.values, organizationId: detail.record.organizationId });
-        setEditor({ detail, definition: detail.definition, editing: false });
+        setEditor({
+          detail,
+          definition: detail.definition,
+          values: detail.record.values,
+          organizationId: detail.record.organizationId,
+          initial: detail.record,
+          editing: false,
+        });
       }
     } catch (cause) {
       if (mine === generation.current) failed(cause);
@@ -264,7 +273,7 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
       const value = filters[field.key];
       if (!value) continue;
       if (field.type === "number" && !Number.isFinite(Number(value))) {
-        setError("查询数值格式无效。");
+        setFilterError("查询数值格式无效。");
         return;
       }
       next.push({
@@ -278,7 +287,10 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
               : value,
       });
     }
+    setFilterError("");
     setQuery((current) => ({ ...current, filters: next, page: 1 }));
+    // Explicit submission always reads again, even when the filter key is unchanged.
+    setRecordAttempt(value => value + 1);
   }
   function refreshRecords() {
     setRecordAttempt(value => value + 1);
@@ -290,9 +302,10 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
   function endTracking() {
     setPendingEnd(null);
     if (!endConfirmation || sending.current || command.current !== pendingEnd) return;
+    focusAfterConfirmation.current = true;
     command.current = null;
     setUncertain(false);
-    closeEditor();
+    setEditor(null);
     setError("");
   }
   function save() {
@@ -300,9 +313,8 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
     const key = ledger.key;
     const record = editor.detail?.record;
     const requestId = crypto.randomUUID();
-    const draft = getValues();
-    const values = { ...draft.values };
-    const organizationId = draft.organizationId;
+    const values = editor.values;
+    const organizationId = editor.organizationId;
     const definitionVersion = ledger.definitionVersion;
     command.current = () => record
       ? adapter.update(key, record.id, { requestId, expectedVersion: record.version, values })
@@ -319,6 +331,7 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
     if (!deleteConfirmation || sending.current || command.current) return;
     const { ledger: { key }, detail: { record: { id, version } } } = deleteConfirmation;
     const request = { requestId: crypto.randomUUID(), expectedVersion: version };
+    focusAfterConfirmation.current = true;
     command.current = () => adapter.remove(key, id, request);
     void send("草稿已删除。");
   }
@@ -333,7 +346,7 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
     try {
       await operation();
       if (mine !== generation.current) return;
-      closeEditor();
+      setEditor(null);
       command.current = null;
       setUncertain(false);
       setNotice(success);
@@ -379,20 +392,21 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
         onConfirm={endTracking}
       />}
       <div className="page-heading">
-        <h1>业务台账</h1>
+        <h1 ref={heading} tabIndex={-1}>业务台账</h1>
         <Button
           label="刷新台账"
           variant="secondary"
           isDisabled={locked || loading}
           onClick={() => discardThen(() => {
-            closeEditor();
+            setEditor(null);
             setError("");
+            setFilterError("");
             setAttempt((value) => value + 1);
           })}
         />
       </div>
       {loading && <p role="status">正在读取已发布台账…</p>}
-      {error && <p role="alert">{error}</p>}
+      {(readError || filterError || error) && <p role="alert">{[readError, filterError, error].filter(Boolean).join(" ")}</p>}
       {uncertain && (
         <div className="published-actions">
           <Button label="重试原操作" isDisabled={busy} onClick={() => void send("原操作已确认。")} />
@@ -542,7 +556,7 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
                       label="关闭记录"
                       variant="secondary"
                       isDisabled={locked}
-                      onClick={() => discardThen(closeEditor)}
+                      onClick={() => discardThen(() => setEditor(null))}
                     />
                   </div>
                   {editor.detail && (
@@ -564,17 +578,25 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
                         所属组织
                         <select
                           required
-                          disabled={!!editor.detail || !editing || locked}
-                          value={organizationId}
-                          onChange={(event) => setValue("organizationId", event.target.value)}
+                          disabled={!!editor.detail}
+                          value={editor.organizationId}
+                          onChange={(event) =>
+                            setEditor(
+                              (current) =>
+                                current && {
+                                  ...current,
+                                  organizationId: event.target.value,
+                                },
+                            )
+                          }
                         >
                           <option value="">请选择组织</option>
                           {editor.detail &&
                             !ledger.organizations.some(
-                              (org) => org.id === organizationId,
+                              (org) => org.id === editor.organizationId,
                             ) && (
-                              <option value={organizationId}>
-                                {organizationId}
+                              <option value={editor.organizationId}>
+                                {editor.organizationId}
                               </option>
                             )}
                           {ledger.organizations.map((org) => (
@@ -589,9 +611,21 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
                           {field.type === "boolean" ? (
                             <CheckboxInput
                               label={field.label}
-                              value={values[field.key] === true}
+                              value={editor.values[field.key] === true}
                               isDisabled={locked || !editing}
-                              onChange={() => changeValue(field.key, getValues("values")[field.key] !== true)}
+                              onChange={() =>
+                                setEditor(
+                                  (current) =>
+                                    current && {
+                                      ...current,
+                                      values: {
+                                        ...current.values,
+                                        [field.key]:
+                                          current.values[field.key] !== true,
+                                      },
+                                    },
+                                )
+                              }
                             />
                           ) : (
                             <>
@@ -607,10 +641,24 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
                                       : "text"
                                 }
                                 step="any"
-                                value={String(values[field.key] ?? "")}
+                                value={String(editor.values[field.key] ?? "")}
                                 onChange={(event) => {
                                   const value = event.target.value;
-                                  changeValue(field.key, value === "" ? null : field.type === "number" ? Number(value) : value);
+                                  setEditor(
+                                    (current) =>
+                                      current && {
+                                        ...current,
+                                        values: {
+                                          ...current.values,
+                                          [field.key]:
+                                            value === ""
+                                              ? null
+                                              : field.type === "number"
+                                                ? Number(value)
+                                                : value,
+                                        },
+                                      },
+                                  );
                                 }}
                               />
                             </>
@@ -622,7 +670,7 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
                       {editing && (
                         <Button
                           label={busy ? "处理中…" : "保存记录"}
-                          isDisabled={locked || !organizationId}
+                          isDisabled={locked || !editor.organizationId}
                           onClick={() => {
                             if (recordForm.current?.reportValidity())
                               save();
@@ -663,8 +711,22 @@ function PublishedLedgersSession({ adapter, onUnauthenticated, active = true }: 
     </section>
   );
 }
-export default function HttpPublishedLedgersPage() {
-  const scope = useContext(PublishedLedgerRouteScope);
-  const adapter = useMemo(() => createPublishedLedgerAdapter(createHttpClient()), []);
-  return scope && <PublishedLedgersPage adapter={adapter} {...scope} />;
+export default function HttpPublishedLedgersPage({
+  onUnauthenticated,
+  active,
+}: {
+  onUnauthenticated(): void;
+  active?: boolean;
+}) {
+  const adapter = useMemo(
+    () => createPublishedLedgerAdapter(createHttpClient()),
+    [],
+  );
+  return (
+    <PublishedLedgersPage
+      adapter={adapter}
+      active={active}
+      onUnauthenticated={onUnauthenticated}
+    />
+  );
 }

@@ -2,7 +2,7 @@ import { useId, type FormEvent } from "react";
 import type { FindingCommandAdapter } from "../adapters/findingCommands";
 import type { FindingRecord } from "../domain/finding";
 import { DispatchCandidatePicker } from "./DispatchCandidatePicker";
-import { BLOCKED, FAILURE_MESSAGE, type ActionDef, type CommandInputErrors, type DispatchErrors, type DispatchValues } from "../features/findings/commandActions";
+import { BLOCKED, FAILURE_MESSAGE, type ActionDef, type CommandInputErrors, type DispatchErrors, type DispatchValues, type Grade } from "../features/findings/commandActions";
 import { FindingReviewHistory } from "./FindingReviewHistory";
 import { useFindingCommandRunner } from "../features/findings/useFindingCommandRunner";
 
@@ -21,14 +21,14 @@ export interface FindingCommandPanelProps {
 interface FormProps {
   action: ActionDef;
   reason: string;
-  grade: string;
+  grade: "" | Grade;
   errors: CommandInputErrors;
   busy: boolean;
   retry: boolean;
   canSubmit: boolean;
   fieldsBlocked: boolean;
   onReason: (value: string) => void;
-  onGrade: (value: string) => void;
+  onGrade: (value: "" | Grade) => void;
   onCancel: () => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   /** 派单用的表单状态与候选查询；非派单动作不用。 */
@@ -52,7 +52,7 @@ function CommandForm({ action, reason, grade, errors, busy, retry, canSubmit, fi
           <label htmlFor={`${uid}-grade`}>
             隐患等级<span className="required-mark" aria-hidden="true"> *</span>
           </label>
-          <select id={`${uid}-grade`} value={grade} disabled={busy || fieldsBlocked} aria-invalid={Boolean(errors.grade)} onChange={(event) => onGrade(event.target.value)}>
+          <select id={`${uid}-grade`} value={grade} disabled={busy || fieldsBlocked} aria-invalid={Boolean(errors.grade)} onChange={(event) => onGrade(event.target.value as "" | Grade)}>
             <option value="">请选择</option>
             <option value="GENERAL">一般</option>
             <option value="MAJOR">重大</option>
@@ -75,14 +75,14 @@ function CommandForm({ action, reason, grade, errors, busy, retry, canSubmit, fi
           />
           <div className="report-field">
             <label htmlFor={`${uid}-dueAt`}>整改期限<span className="required-mark" aria-hidden="true"> *</span></label>
-            <input id={`${uid}-dueAt`} type="datetime-local" value={dispatch.values.dueAt} disabled={busy || fieldsBlocked} aria-invalid={Boolean(dispatch.errors.dueAt)} aria-describedby={`${uid}-dueAt-hint${dispatch.errors.dueAt ? ` ${uid}-dueAt-error` : ""}`} onChange={(event) => dispatch.onChange({ ...dispatch.values, dueAt: event.target.value })} />
-            <p id={`${uid}-dueAt-hint`} className="field-hint">按北京时间（Asia/Shanghai）填写，与你的电脑时区无关。</p>
-            {dispatch.errors.dueAt && <p id={`${uid}-dueAt-error`} className="field-error">{dispatch.errors.dueAt}</p>}
+            <input id={`${uid}-dueAt`} type="datetime-local" value={dispatch.values.dueAt} disabled={busy || fieldsBlocked} aria-invalid={Boolean(dispatch.errors.dueAt)} onChange={(event) => dispatch.onChange({ ...dispatch.values, dueAt: event.target.value })} />
+            <p className="field-hint">按北京时间（Asia/Shanghai）填写，与你的电脑时区无关。</p>
+            {dispatch.errors.dueAt && <p className="field-error">{dispatch.errors.dueAt}</p>}
           </div>
           <div className="report-field">
             <label htmlFor={`${uid}-requirements`}>整改要求<span className="required-mark" aria-hidden="true"> *</span></label>
-            <textarea id={`${uid}-requirements`} rows={3} value={dispatch.values.requirements} disabled={busy || fieldsBlocked} aria-invalid={Boolean(dispatch.errors.requirements)} aria-describedby={dispatch.errors.requirements ? `${uid}-requirements-error` : undefined} onChange={(event) => dispatch.onChange({ ...dispatch.values, requirements: event.target.value })} />
-            {dispatch.errors.requirements && <p id={`${uid}-requirements-error`} className="field-error">{dispatch.errors.requirements}</p>}
+            <textarea id={`${uid}-requirements`} rows={3} value={dispatch.values.requirements} disabled={busy || fieldsBlocked} aria-invalid={Boolean(dispatch.errors.requirements)} onChange={(event) => dispatch.onChange({ ...dispatch.values, requirements: event.target.value })} />
+            {dispatch.errors.requirements && <p className="field-error">{dispatch.errors.requirements}</p>}
           </div>
         </>
       )}
