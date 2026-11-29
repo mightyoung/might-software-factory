@@ -1,4 +1,3 @@
-import { LoginPageCore } from "./features/session/LoginPage";
 import { lazyRouteComponent, type RouteComponent } from "@tanstack/react-router";
 import { syntheticPresentation } from "./adapters/syntheticPresentation";
 import type { ComponentProps } from "react";
@@ -8,13 +7,16 @@ import { syntheticSessionAdapter } from "./adapters/sessionAdapter";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AppShell } from "./components/AppShell";
 import { FindingsLedgerCore as FindingsLedger } from "./features/findings/FindingsLedger";
+import { FindingReportFormCore } from "./components/FindingReportForm";
+import { LoginPageCore } from "./features/session/LoginPage";
 import { SessionProviderWithAdapter as SessionProvider, useSession } from "./features/session/SessionProvider";
 import { useAppMenu } from "./features/session/useAppMenu";
 import { hasPermission, type ApplicationId, type SessionBootstrap } from "./domain/session";
 import { LOGIN_PATH, loginPathWithNext, parsePath, safeNextPath, tenantPath } from "./routing/paths";
 import { navigate, RouteLeaveProvider, useLocation } from "./routing/router";
 import { withoutFindingSelection } from "./routing/findingSearch";
-import { PublishedLedgerRouteScope } from "./routing/publishedLedgerRouteScope";
+import { PermissionConfigRouteScope } from "./routing/permissionConfigRouteScope";
+import { LedgerConfigRouteScope } from "./routing/ledgerConfigRouteScope";
 import { createWorkspaceRouteMatcher } from "./routing/workspaceRoutes";
 import { draftOwnerKey } from "./features/session/draftStash";
 import { ModeProvider, useAppMode, type AppMode } from "./mode";
@@ -30,10 +32,7 @@ import { parseEntityRoute } from "./routing/entityPaths";
 import { EntityLedgerPage } from "./features/ledger/EntityLedgerPage";
 import type { EntityLedgerFactory } from "./features/ledger/model";
 
-const FindingReportFormCore = lazy(() => import("./components/FindingReportForm").then(({ FindingReportFormCore }) => ({ default: FindingReportFormCore })));
-const PermissionConfigPage = lazy(() => import("./features/platform/LedgerConfigPage").then(module => ({ default: module.PermissionConfigPage })));
-
-const LedgerConfigPage = lazy(() => import("./features/platform/LedgerConfigPage").then(module => ({ default: module.LedgerConfigPage })));
+const PublishedLedgersPage = lazy(() => import("./features/publishedLedgers/PublishedLedgersPage"));
 
 /** 台账读取与上报提交的一对适配器；合成实现共享内存数据，HTTP 实现各自走服务端。 */
 export interface FindingStore {
@@ -75,16 +74,13 @@ interface RouteDef {
 }
 
 const ROUTES: readonly RouteDef[] = [
-  {
-    rest: "platform/ledgers", application: "platform", permission: "ledger.directory.open",
-    page: { kind: "published-ledgers", title: "业务台账" },
-    component: lazyRouteComponent(() => import("./features/publishedLedgers/PublishedLedgersPage")),
-  },
+  { rest: "platform/ledgers", application: "platform", permission: "ledger.directory.open", page: { kind: "published-ledgers", title: "业务台账" } },
   {
     rest: "platform/ledger-configurations",
     application: "platform",
     permission: "ledger.configuration.read",
     page: { kind: "ledger-configurations", title: "台账配置" },
+    component: lazyRouteComponent(() => import("./features/platform/LedgerConfigPage"), "LedgerConfigPage"),
   },
   {
     rest: "safety/findings",
@@ -127,11 +123,12 @@ const ROUTES: readonly RouteDef[] = [
     application: "platform",
     permission: "platform.permission.read",
     page: { kind: "permissions", title: "权限配置" },
+    component: lazyRouteComponent(() => import("./features/platform/LedgerConfigPage"), "PermissionConfigRoute"),
   },
 ];
 
 const workspaceRoutes = createWorkspaceRouteMatcher(ROUTES);
-const PublishedLedgerRoute = workspaceRoutes.componentFor("platform/ledgers");
+const LedgerConfigRoute = workspaceRoutes.componentFor("platform/ledger-configurations");
 
 function applicationOfPath(rest: string): ApplicationId | null {
   const entity = parseEntityRoute(rest);
@@ -183,7 +180,7 @@ function FindingReportPage({ adapter, draftKey, onUnauthenticated, presentation 
   return <section className="ledger-main">
     <div className="page-heading"><h1>隐患上报</h1>{!open && <button type="button" className="button button-primary" onClick={() => setOpen(true)}>新建上报</button>}</div>
     <p>可上报你有权提交的隐患。</p>
-    {open && <Suspense fallback={<p role="status">正在载入上报表单…</p>}><FindingReportFormCore validateDraft={presentation?.validateDraft} adapter={adapter} draftKey={draftKey} onClose={() => setOpen(false)} onSubmitted={() => {}} onUnauthenticated={onUnauthenticated} /></Suspense>}
+    {open && <FindingReportFormCore validateDraft={presentation?.validateDraft} adapter={adapter} draftKey={draftKey} onClose={() => setOpen(false)} onSubmitted={() => {}} onUnauthenticated={onUnauthenticated} />}
   </section>;
 }
 
@@ -289,8 +286,8 @@ function AppRouter({ createFindingStore, createPermissionAdmin, createEntityLedg
   const canPublishLedgerConfig = hasPermission(session, "ledger.configuration.publish");
   const platformHttp = mode === "http" && session.applications.some(app => app.id === "platform");
   const activeLedgerPage = !routingTransition && authorizedApplication === "platform" && canReadRoute ? route?.page.kind : undefined;
-  const isConfigOpen = activeLedgerPage === "ledger-configurations";
-  const isRecordsOpen = activeLedgerPage === "published-ledgers" && matchedComponent === PublishedLedgerRoute;
+  const isConfigOpen = activeLedgerPage === "ledger-configurations" && matchedComponent === LedgerConfigRoute;
+  const isRecordsOpen = activeLedgerPage === "published-ledgers";
   const canKeepLedgerConfig = platformHttp &&
     (hasPermission(session, "ledger.configuration.read") || canManageLedgerConfig || canPublishLedgerConfig);
 
@@ -375,14 +372,15 @@ function AppRouter({ createFindingStore, createPermissionAdmin, createEntityLedg
     content = mode !== "http" ? <StatusPage title="需连接后端" description={route.page.kind === "published-ledgers" ? "请连接后端后使用业务台账。" : "请连接后端后配置台账。"} /> : null;
   } else if (route.page.kind === "permissions") {
     title = route.page.title;
-    content = (
+    const PermissionConfigRoute = matchedComponent;
+    content = PermissionConfigRoute && (
       <Suspense fallback={<p role="status">正在载入权限配置…</p>}>
-        <PermissionConfigPage
-          adapter={permissionAdmin}
-          onPermissionsChanged={refresh}
-          canManage={hasPermission(session, "platform.permission.manage")}
-          onUnauthenticated={expire}
-        />
+        <PermissionConfigRouteScope.Provider value={{
+          adapter: permissionAdmin, onPermissionsChanged: refresh,
+          canManage: hasPermission(session, "platform.permission.manage"), onUnauthenticated: expire,
+        }}>
+          <PermissionConfigRoute />
+        </PermissionConfigRouteScope.Provider>
       </Suspense>
     );
   } else {
@@ -410,16 +408,16 @@ function AppRouter({ createFindingStore, createPermissionAdmin, createEntityLedg
       title={title}
     >
       {content}
-      {canKeepLedgerConfig && (
+      {canKeepLedgerConfig && LedgerConfigRoute && (
         <RetainedRoute active={isConfigOpen} loading="正在载入配置页面…">
-          <LedgerConfigPage active={isConfigOpen} canManage={canManageLedgerConfig} canPublish={canPublishLedgerConfig} onUnauthenticated={expire} />
+          <LedgerConfigRouteScope.Provider value={{ active: isConfigOpen, canManage: canManageLedgerConfig, canPublish: canPublishLedgerConfig, onUnauthenticated: expire }}>
+            <LedgerConfigRoute />
+          </LedgerConfigRouteScope.Provider>
         </RetainedRoute>
       )}
-      {platformHttp && PublishedLedgerRoute && hasPermission(session, "ledger.directory.open") && (
+      {platformHttp && hasPermission(session, "ledger.directory.open") && (
         <RetainedRoute active={isRecordsOpen} loading="正在载入业务台账…">
-          <PublishedLedgerRouteScope.Provider value={{ active: isRecordsOpen, onUnauthenticated: expire }}>
-            <PublishedLedgerRoute />
-          </PublishedLedgerRouteScope.Provider>
+          <PublishedLedgersPage active={isRecordsOpen} onUnauthenticated={expire} />
         </RetainedRoute>
       )}
     </AppShell>

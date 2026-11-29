@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -58,6 +59,33 @@ afterEach(() => {
 });
 
 describe("LedgerConfigPage", () => {
+  it("guards workflow-only changes and resets local selection when reloading the same version", async () => {
+    const api = adapter();
+    render(<LedgerConfigPage adapter={api} canManage canPublish onUnauthenticated={vi.fn()} />);
+    const entry = await screen.findByRole("button", { name: /采购申请/ });
+    fireEvent.click(entry);
+    await waitFor(() => expect(screen.getByLabelText("台账名称")).toHaveValue("采购申请"));
+    const editor = within(await screen.findByRole("region", { name: "流程设计" }));
+    await waitFor(() => expect(editor.getByRole("button", { name: "插入办理节点" })).not.toBeDisabled());
+    fireEvent.click(editor.getByRole("button", { name: "插入办理节点" }));
+    expect(editor.getByLabelText("节点名称")).toHaveValue("办理");
+    fireEvent.click(entry);
+    const confirmation = () => screen.queryByRole("alertdialog", { name: "放弃未保存的修改？" });
+    const cancel = await screen.findByRole("button", { name: "继续编辑" });
+    fireEvent.click(cancel);
+    await waitFor(() => expect(confirmation()).not.toBeInTheDocument());
+    expect(editor.getByLabelText("节点名称")).toHaveValue("办理");
+    expect(api.versions).toHaveBeenCalledTimes(1);
+    expect(api.save).not.toHaveBeenCalled();
+    fireEvent.click(entry);
+    const discard = await screen.findByRole("button", { name: "放弃并切换" });
+    fireEvent.click(discard);
+    await waitFor(() => expect(confirmation()).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("节点名称")).toHaveValue("登记"));
+    expect(api.versions).toHaveBeenCalledTimes(2);
+    expect(api.save).not.toHaveBeenCalled();
+  });
+
   it("copies a saved historical version into an independent first draft", async () => {
     const api = adapter();
     const historical = {
@@ -244,9 +272,10 @@ describe("LedgerConfigPage", () => {
   it("rechecks the directory on return and hides revoked names while keeping the local draft for an authorized retry", async () => {
     const api = adapter();
     const load = vi.mocked(api.list);
+    let deny!: (reason: unknown) => void;
     load.mockReset()
       .mockResolvedValueOnce([{ ...first, latestVersion: 1 }])
-      .mockRejectedValueOnce(new ApiError(403, "FORBIDDEN", null, false))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { deny = reject; }))
       .mockResolvedValueOnce([{ ...first, latestVersion: 1 }]);
     const props = { adapter: api, canManage: true, canPublish: true, onUnauthenticated: vi.fn() };
     const view = render(<LedgerConfigPage {...props} />);
@@ -255,6 +284,10 @@ describe("LedgerConfigPage", () => {
     view.rerender(<LedgerConfigPage {...props} active={false} />);
     expect(load).toHaveBeenCalledTimes(1);
     view.rerender(<LedgerConfigPage {...props} />);
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: /采购申请/ })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("台账名称")).not.toBeInTheDocument();
+    deny(new ApiError(403, "FORBIDDEN", null, false));
     expect(await screen.findByRole("alert")).toHaveTextContent("没有执行此配置操作的权限");
     expect(screen.queryByRole("button", { name: /采购申请/ })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("台账名称")).not.toBeInTheDocument();
@@ -268,7 +301,8 @@ describe("LedgerConfigPage", () => {
 
   it("starts no inactive request and aborts a pending list on identity change; 401 uses the current session callback", async () => {
     const api = adapter();
-    const load = vi.mocked(api.list).mockImplementation(() => new Promise(() => {}));
+    let failOld!: (reason: unknown) => void;
+    const load = vi.mocked(api.list).mockImplementation(() => new Promise((_resolve, reject) => { failOld = reject; }));
     const oldLogin = vi.fn();
     const view = render(<LedgerConfigPage adapter={api} active={false} canManage canPublish onUnauthenticated={oldLogin} />);
     expect(load).not.toHaveBeenCalled();
@@ -288,9 +322,27 @@ describe("LedgerConfigPage", () => {
     view.rerender(<LedgerConfigPage adapter={next} canManage canPublish onUnauthenticated={nextLogin} />);
     await waitFor(() => expect(nextLogin).toHaveBeenCalledTimes(1));
     expect(signal?.aborted).toBe(true);
+    await act(async () => { failOld(new ApiError(401, "UNAUTHENTICATED", null, false)); });
+    expect(nextLogin).toHaveBeenCalledTimes(1);
     expect(oldLogin).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /采购申请/ })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("台账名称")).not.toBeInTheDocument();
+  });
+
+  it("discards a loaded draft when the newly authorized directory omits its key", async () => {
+    const api = adapter();
+    const load = vi.mocked(api.list).mockResolvedValueOnce([{ ...first, latestVersion: 1 }]).mockResolvedValueOnce([]);
+    const props = { adapter: api, canManage: true, canPublish: true, onUnauthenticated: vi.fn() };
+    const view = render(<LedgerConfigPage {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+    fireEvent.change(await screen.findByDisplayValue("采购申请"), { target: { value: "必须清除的旧草稿" } });
+    view.rerender(<LedgerConfigPage {...props} active={false} />);
+    view.rerender(<LedgerConfigPage {...props} />);
+    await screen.findByText("暂无台账配置。");
+    expect(screen.getByLabelText("台账名称")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "保存草稿" })).toHaveAttribute("aria-disabled", "true");
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(api.save).not.toHaveBeenCalled();
   });
 
   it("retries a failed list load without creating a draft version", async () => {

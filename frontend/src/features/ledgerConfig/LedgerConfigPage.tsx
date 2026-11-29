@@ -1,12 +1,15 @@
+import { randomUuid } from "../../domain/randomUuid";
 import { useQuery } from "@tanstack/react-query";
 import { createWorkspaceQueryClient } from "../../api/workspaceQueryClient";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { LedgerConfigRouteScope } from "../../routing/ledgerConfigRouteScope";
 import { WorkbenchConfirmDialog } from "../../components/WorkbenchConfirmDialog";
 import { useUnsavedGuard } from "../../components/useUnsavedGuard";
 import { createHttpLedgerConfig } from "./model";
 import { LedgerViewPreview } from "./LedgerViewPreview";
+import { defaultWorkflow, LedgerWorkflowEditor } from "./LedgerWorkflowEditor";
 import { LedgerViewOrder } from "./LedgerViewOrder";
 import { ApiError, createHttpClient } from "../../api/httpClient";
 import type {
@@ -17,6 +20,8 @@ import type {
   LedgerField,
 } from "./model";
 import "./ledger-config.css";
+
+const listKey = ["config"] as const;
 
 const empty = (): LedgerConfiguration => ({
   name: "",
@@ -45,8 +50,8 @@ type Operation = {
 };
 
 const orderedViews = [
-  { property: "listFields", label: "列表字段顺序" },
-  { property: "queryFields", label: "查询字段顺序" },
+  { property: "listFields", label: "列表字段顺序", option: "列表显示" },
+  { property: "queryFields", label: "查询字段顺序", option: "允许查询" },
 ] as const;
 
 function ConfigurationOrder({ definition }: { definition: LedgerConfiguration }) {
@@ -80,11 +85,7 @@ function ConfigurationPreview({
       <table>
         <thead>
           <tr>
-            <th>字段</th>
-            <th>类型</th>
-            <th>必填</th>
-            <th>列表</th>
-            <th>查询</th>
+            {["字段", "类型", "必填", "列表", "查询"].map(label => <th key={label}>{label}</th>)}
           </tr>
         </thead>
         <tbody>
@@ -107,6 +108,12 @@ function ConfigurationPreview({
         </tbody>
       </table>
       <ConfigurationOrder definition={definition} />
+      {definition.workflow ? (
+        <details>
+          <summary>查看流程图</summary>
+          <LedgerWorkflowEditor workflow={definition.workflow} disabled />
+        </details>
+      ) : <p>此版本未保存流程。</p>}
     </div>
   );
 }
@@ -131,12 +138,11 @@ export function LedgerConfigPage(props: LedgerConfigProps) {
 function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated, active = true }: LedgerConfigProps) {
   const [key, setKey] = useState("");
   const [snapshot, setSnapshot] = useState<ConfigurationSnapshot | null>(null);
+  const [workflowEpoch, setWorkflowEpoch] = useState(0);
   const [draft, setDraft] = useState<LedgerConfiguration>(empty);
   const [history, setHistory] = useState<ConfigurationSnapshot[]>([]);
   const [compared, setCompared] = useState<ConfigurationSnapshot | null>(null);
   const [copySource, setCopySource] = useState<ConfigurationSnapshot | null>(null);
-  const [loadAttempt, setLoadAttempt] = useState(0);
-  const [failedAuthorization, setFailedAuthorization] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -147,7 +153,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
   useEffect(() => { setPendingSwitch(null); }, [adapter, active]);
   const dirty = snapshot
     ? JSON.stringify(draft) !== JSON.stringify(snapshot.definition)
-    : Boolean(key || draft.name || draft.fields.length);
+    : Boolean(key || draft.name || draft.fields.length || draft.workflow);
   const protectingOperation = runningOperation.current || recovery !== null;
   const locked = busy || recovery !== null;
   useUnsavedGuard(
@@ -168,45 +174,45 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
         "配置已被其他人更新。你的输入已保留，请重新打开此台账核对最新版本。",
       );
     else if (cause instanceof ApiError && cause.status === 400)
-      setError("配置未通过校验，请检查字段标识、名称以及列表和查询字段。");
+      setError("配置未通过校验，请检查字段标识、名称、列表和查询字段及流程配置。");
     else setError("操作未确认成功，请稍后重试。");
   }
   const [reads] = useState(createWorkspaceQueryClient);
-  const listKey = ["ledger-config-directory", loadAttempt] as const;
   const directory = useQuery({
     queryKey: listKey,
     enabled: active,
     queryFn: ({ signal }) => adapter.list(signal),
   }, reads);
   const loading = active && (directory.isPending || directory.isFetching);
-  const items = directory.isSuccess && !loading ? directory.data : [];
+  const ready = active && directory.isSuccess && !loading;
+  const items = ready ? directory.data : [];
   const loadStatus = directory.error instanceof ApiError ? directory.error.status : 0;
-  const denied = loadStatus === 401 || loadStatus === 403;
-  const blocked = denied || (failedAuthorization && (!directory.isSuccess || loading));
-  // A reactivation rechecks authority before revealing a retained loaded draft.
-  const hideDraft = blocked || (loading && (snapshot !== null || copySource !== null));
+  const origin = snapshot ?? copySource;
+  const missing = ready && origin !== null && !items.some(item => item.key === origin.key);
+  const unavailable = !ready || missing;
+  const hideDraft = directory.isError || missing || (!ready && origin !== null);
   const listError = directory.isError
     ? loadStatus === 401 ? "登录已失效，请重新登录。"
       : loadStatus === 403 ? "你没有执行此配置操作的权限。"
-        : "暂时无法读取台账配置，请稍后重试。"
+        : "无法读取台账配置。"
     : "";
   useEffect(() => {
-    if (denied) setFailedAuthorization(true);
-    else if (directory.isSuccess && !loading) setFailedAuthorization(false);
-  }, [denied, directory.isSuccess, loading]);
-  useEffect(() => {
-    if (loadStatus === 401) onUnauthenticated();
-  }, [directory.error, loadStatus, onUnauthenticated]);
-  useEffect(() => {
-    if (!active) void reads.cancelQueries({ queryKey: ["ledger-config-directory"] });
-  }, [active, reads]);
-  useEffect(() => {
+    if (!missing) return;
+    // Drop stale details and any frozen retry, before a new render exposes controls.
     lifetime.current += 1;
-    return () => { lifetime.current += 1; };
-  }, []);
+    setBusy(false);
+    setPendingSwitch(null);
+    setRecovery(null);
+    create(null);
+  }, [missing]);
+  useEffect(() => {
+    if (!active) void reads.cancelQueries();
+    else if (loadStatus === 401) onUnauthenticated();
+  }, [active, directory.error, loadStatus, onUnauthenticated, reads]);
+  useEffect(() => () => { lifetime.current += 1; }, []);
 
   function switchDraft(target: SwitchDraft, confirmed = false) {
-    if (!active || blocked || loading || locked || runningOperation.current || (target.kind !== "select" && !canManage)) return;
+    if (unavailable || locked || runningOperation.current || (target.kind !== "select" && !canManage)) return;
     if (target.kind === "select" && !items.some(item => item.key === target.item.key)) return;
     if (dirty && !confirmed) {
       setPendingSwitch((current) => current ?? target);
@@ -219,6 +225,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
     }
   }
   function showSnapshot(next: ConfigurationSnapshot) {
+    setWorkflowEpoch((current) => current + 1);
     setSnapshot(next);
     setDraft(next.definition);
     setCompared(null);
@@ -251,6 +258,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
     }
   }
   function create(source: ConfigurationSnapshot | null) {
+    setWorkflowEpoch((current) => current + 1);
     setKey("");
     setSnapshot(null);
     setDraft(source ? { ...structuredClone(source.definition), name: source.definition.name + "副本" } : empty());
@@ -289,7 +297,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
   function mutate(action: Operation["action"], sourceVersion?: number) {
     const target = key.trim();
     if (
-      blocked || loading || locked || runningOperation.current ||
+      unavailable || locked || runningOperation.current ||
       !(action === "publish" ? canPublish : canManage) ||
       !target ||
       (action === "publish" && (dirty || !snapshot))
@@ -302,7 +310,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
     const publishedVersion = snapshot?.publishedVersion ?? null;
     // Capture the immutable request at the first explicit action. A retry cannot
     // pick up another ledger, edited draft, new version, or idempotency key.
-    const id = action === "publish" ? null : crypto.randomUUID();
+    const id = action === "publish" ? null : randomUuid();
     void runOperation({
       action, key, version, sourceVersion,
       send: () => action === "save"
@@ -315,7 +323,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
 
   async function runOperation(operation: Operation) {
     const { action, key: operationKey, version, sourceVersion } = operation;
-    if (blocked || loading || busy || runningOperation.current || !(action === "publish" ? canPublish : canManage)) return;
+    if (unavailable || busy || runningOperation.current || !(action === "publish" ? canPublish : canManage)) return;
     const mine = lifetime.current;
     runningOperation.current = true;
     setBusy(true);
@@ -387,7 +395,7 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
   }
   return (
     <section className="config-page">
-      {active && !hideDraft && !loading && pendingSwitch && <WorkbenchConfirmDialog
+      {!unavailable && pendingSwitch && <WorkbenchConfirmDialog
         title="放弃未保存的修改？"
         description={pendingSwitch.kind === "restore"
           ? "恢复历史版本会替换未保存的修改，并创建新草稿，不会直接发布。"
@@ -401,11 +409,11 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
       />}
       <div className="page-heading">
         <h1>台账配置</h1>
-        {canManage && !blocked && (
+        {canManage && !hideDraft && (
           <Button
             label="新建台账"
             variant="secondary"
-            isDisabled={locked || loading}
+            isDisabled={locked || unavailable}
             onClick={() => switchDraft({ kind: "create", source: null })}
           />
         )}
@@ -417,14 +425,14 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
           label="重新载入台账列表"
           isDisabled={busy}
           variant="secondary"
-          onClick={() => setLoadAttempt((value) => value + 1)}
+          onClick={() => { void directory.refetch(); }}
         />
       )}
       {!hideDraft && notice && <p role="status">{notice}</p>}
       {!hideDraft && copySource && <p role="status">已从台账 {copySource.definition.name}（{copySource.key}）的版本 {copySource.version} 复制配置，请用新标识保存草稿。</p>}
       {!hideDraft && <div className="config-layout">
         <nav aria-label="已配置台账" className="config-list">
-          {items.length === 0 && !loading && !directory.isError && (
+          {items.length === 0 && !loading && (
             <p>暂无台账配置。</p>
           )}
           {items.map((item) => (
@@ -476,24 +484,12 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
             {draft.fields.map((field, index) => (
               <fieldset key={index} className="config-field">
                 <legend>字段 {index + 1}</legend>
-                <label>
-                  字段标识
-                  <input
-                    value={field.key}
-                    onChange={(event) =>
-                      updateField(index, { key: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  字段名称
-                  <input
-                    value={field.label}
-                    onChange={(event) =>
-                      updateField(index, { label: event.target.value })
-                    }
-                  />
-                </label>
+                {(["key", "label"] as const).map(property => (
+                  <label key={property}>
+                    {property === "key" ? "字段标识" : "字段名称"}
+                    <input value={field[property]} onChange={event => updateField(index, { [property]: event.target.value })} />
+                  </label>
+                ))}
                 <label>
                   字段类型
                   <select
@@ -519,18 +515,15 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
                     updateField(index, { required: !field.required })
                   }
                 />
-                <CheckboxInput
-                  label="列表显示"
-                  value={draft.listFields.includes(field.key)}
-                  isDisabled={!canManage || locked || !field.key}
-                  onChange={() => toggleView("listFields", field.key)}
-                />
-                <CheckboxInput
-                  label="允许查询"
-                  value={draft.queryFields.includes(field.key)}
-                  isDisabled={!canManage || locked || !field.key}
-                  onChange={() => toggleView("queryFields", field.key)}
-                />
+                {orderedViews.map(({ property, option }) => (
+                  <CheckboxInput
+                    key={property}
+                    label={option}
+                    value={draft[property].includes(field.key)}
+                    isDisabled={!canManage || locked || !field.key}
+                    onChange={() => toggleView(property, field.key)}
+                  />
+                ))}
                 <Button
                   label={`移除字段 ${index + 1}`}
                   variant="secondary"
@@ -575,6 +568,13 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
             onChange={(property, keys) =>
               setDraft((current) => ({ ...current, [property]: keys }))
             }
+          />
+          {!draft.workflow && <p>尚未保存流程，画布显示的是默认示意。编辑后才会保存流程。</p>}
+          <LedgerWorkflowEditor
+            key={workflowEpoch}
+            workflow={draft.workflow ?? defaultWorkflow()}
+            disabled={!active || !canManage || locked || loading}
+            onChange={(workflow) => setDraft((current) => ({ ...current, workflow }))}
           />
           <LedgerViewPreview definition={draft} />
           {recovery && (
@@ -677,12 +677,8 @@ function LedgerConfigSession({ adapter, canManage, canPublish, onUnauthenticated
   );
 }
 
-export default function HttpLedgerConfigPage(props: {
-  active?: boolean;
-  canManage: boolean;
-  canPublish: boolean;
-  onUnauthenticated: () => void;
-}) {
+export default function HttpLedgerConfigPage() {
+  const scope = useContext(LedgerConfigRouteScope);
   const adapter = useMemo(() => createHttpLedgerConfig(createHttpClient()), []);
-  return <LedgerConfigPage {...props} adapter={adapter} />;
+  return scope && <LedgerConfigPage {...scope} adapter={adapter} />;
 }

@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { createWorkspaceQueryClient } from "../../api/workspaceQueryClient";
 import type { ComponentProps } from "react";
 import { mockFindingLedger } from "../../adapters/findingLedger";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   classifyFindingLedgerReadFailure,
   type FindingLedgerAdapter,
@@ -15,6 +15,7 @@ import type { FindingCommandAdapter } from "../../adapters/findingCommands";
 import type { FindingEvidenceAdapter } from "../../adapters/findingEvidence";
 import type { FindingSubmitAdapter } from "../../adapters/findingSubmit";
 import { FindingDetailsCore } from "../../components/FindingDetails";
+import { FindingReportFormCore } from "../../components/FindingReportForm";
 import { LedgerQueryForm } from "../../components/LedgerQueryForm";
 import { LedgerTable } from "../../components/LedgerTable";
 import { createEmptyQuery, type PageResult, type QueryValue, type QueryValues } from "../../domain/ledger";
@@ -55,8 +56,6 @@ const firstPage: PageResult<FindingRecord> = {
   total: 0,
   pageCount: 1,
 };
-
-const FindingReportFormCore = lazy(() => import("../../components/FindingReportForm").then(({ FindingReportFormCore }) => ({ default: FindingReportFormCore })));
 
 export function FindingsLedgerCore(props: FindingsLedgerProps) {
   const [scope, setScope] = useState({ adapter: props.adapter, submit: props.submitAdapter, generation: 0 });
@@ -113,7 +112,7 @@ function FindingsLedgerBody({
   const [page, setPage] = useState<PageResult<FindingRecord>>(firstPage);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [refreshKey, setRefreshKey] = useState(0);
-  // Apply a history change before Query observes the old filters or page.
+  // Synchronize history before running a list query with stale fields or page.
   if (queryState.status !== findingState) {
     setQueryState(fromRoute());
     setPageIndex(1);
@@ -246,7 +245,7 @@ function FindingsLedgerBody({
     setPageIndex(1);
     setSelectedIds(new Set());
     if (nextSearch !== search) navigate(path + nextSearch + window.location.hash);
-    setRefreshKey((value) => value + 1);
+    setRefreshKey(value => value + 1);
   }
 
   function handleReset() {
@@ -351,7 +350,6 @@ function FindingsLedgerBody({
       </section>}
 
       {reporting && submitAdapter && (
-        <Suspense fallback={<p role="status">正在载入上报表单…</p>}>
         <FindingReportFormCore
           validateDraft={presentation?.validateDraft}
           adapter={submitAdapter}
@@ -362,7 +360,6 @@ function FindingsLedgerBody({
           draftKey={draftKey}
           {...(relatedTo ? { relatedTo } : {})}
         />
-        </Suspense>
       )}
 
       {selectedFindingId && !reporting && (
