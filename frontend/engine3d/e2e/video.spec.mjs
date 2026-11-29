@@ -72,3 +72,24 @@ test("synthetic video handles unavailable Canvas 2D without attaching media", as
   await expect(region.getByRole("status")).toHaveText("当前浏览器无法启动合成视频。");
   await expect(region.locator("video")).toHaveCount(0);
 });
+
+for (const missing of ["#video-samples", "#video-slots", "#video-status"]) {
+  test(`synthetic video skips a partial mount without ${missing}`, async ({ page }) => {
+    const pageErrors = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.addInitScript((selector) => {
+      const query = document.querySelector.bind(document);
+      document.querySelector = function (value) {
+        if (value === selector) {
+          document.documentElement.dataset.videoMountProbed = "true";
+          return null;
+        }
+        return query(value);
+      };
+    }, missing);
+    await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("data-video-mount-probed", "true");
+    await expect(page.getByRole("button", { name: "打开信号 A" })).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
+}

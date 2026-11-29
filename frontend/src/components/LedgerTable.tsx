@@ -42,10 +42,13 @@ export function LedgerTable<T extends RowData>({
     columns: columnDefs,
     getRowId: getKey,
   });
+  // Ledger schemas are flat; one set of model headers drives both labels and cells.
+  const visibleColumns = table.getHeaderGroups()[0]?.headers
+    .map(({ column }) => columns.find(({ key }) => key === column.id))
+    .filter((column) => column !== undefined) ?? [];
   const visibleRows = table.getRowModel().rows;
   const selectedCount = visibleRows.filter((row) => selectedIds.has(row.id)).length;
-  const someSelected = selectedCount > 0 && selectedCount < visibleRows.length;
-  const pageSelection = someSelected ? "indeterminate" : selectedCount > 0;
+  const pageSelection = selectedCount === 0 ? false : selectedCount === visibleRows.length ? true : "indeterminate";
 
   return (
     <div className="table-scroll-region">
@@ -62,7 +65,7 @@ export function LedgerTable<T extends RowData>({
                 onChange={onTogglePage}
               />
             </th>
-            {columns.map((column) => (
+            {visibleColumns.map((column) => (
               <th key={column.key} scope="col">
                 {column.label}
               </th>
@@ -81,12 +84,12 @@ export function LedgerTable<T extends RowData>({
                   <CheckboxInput
                     size="sm"
                     isLabelHidden
-                    label={`选择 ${getLabel ? getLabel(original) : id}`}
+                    label={`选择 ${getLabel?.(original) ?? id}`}
                     value={selectedIds.has(id)}
                     onChange={() => onToggleRow(id)}
                   />
                 </td>
-                {columns.map((column) => {
+                {visibleColumns.map((column) => {
                   const value = row.getValue<string>(column.key);
                   return (
                     <td key={column.key}>
@@ -110,7 +113,7 @@ export function LedgerTable<T extends RowData>({
           })}
           {visibleRows.length === 0 && (
             <tr>
-              <td colSpan={columns.length + 2} className="empty-cell">
+              <td colSpan={visibleColumns.length + 2} className="empty-cell">
                 当前筛选条件下没有{demo ? "演示" : ""}记录。
               </td>
             </tr>

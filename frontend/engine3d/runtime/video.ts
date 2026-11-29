@@ -1,16 +1,18 @@
 import { VideoSlots } from "../core/VideoSlots.ts";
 
 export function mountSyntheticVideo() {
-  const gallery = document.querySelector<HTMLElement>("#video-samples")!;
-  const cards = document.querySelector<HTMLElement>("#video-slots")!;
-  const status = document.querySelector<HTMLElement>("#video-status")!;
+  const gallery = document.querySelector<HTMLElement>("#video-samples");
+  const cards = document.querySelector<HTMLElement>("#video-slots");
+  const status = document.querySelector<HTMLElement>("#video-status");
+  if (!gallery || !cards || !status) return;
   const now = () => performance.now();
   const observed = new Map<string, { visible: boolean; sync: () => void }>();
   let suspended = false;
   const active = () => !document.hidden && !suspended;
   const observer = new IntersectionObserver((records) => {
     for (const record of records) {
-      const id = (record.target as HTMLElement).dataset.slot!;
+      const id = (record.target as HTMLElement).dataset.slot;
+      if (!id) continue;
       const entry = observed.get(id);
       if (!entry) continue;
       entry.visible = record.isIntersecting;
