@@ -36,6 +36,7 @@ export function EvidenceUploadPanel({ finding, adapter, commands, onSubmitted, o
   const input = useRef<HTMLInputElement>(null);
   const [statement, setStatement] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [statementInvalid, setStatementInvalid] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   // 同一份内容的重试复用同一个幂等键；内容变了才换新键。
   const attempt = useRef<{ payload: string; key: string } | null>(null);
@@ -53,7 +54,12 @@ export function EvidenceUploadPanel({ finding, adapter, commands, onSubmitted, o
 
   async function submit() {
     if (!commands || !ready || submitting) return;
-    if (text === "" || [...text].length > STATEMENT_MAX) return setSubmitError(`请填写整改说明，最多 ${STATEMENT_MAX} 个字。`);
+    if (text === "" || [...text].length > STATEMENT_MAX) {
+      setSubmitError(null);
+      setStatementInvalid(true);
+      return;
+    }
+    setStatementInvalid(false);
     const command = { kind: "submitRemediation" as const, evidenceSetId: evidenceSetId!, statement: text };
     const payload = JSON.stringify([finding.id, finding.version, command]);
     if (attempt.current?.payload !== payload) attempt.current = { payload, key: newIdempotencyKey() };
@@ -124,7 +130,13 @@ export function EvidenceUploadPanel({ finding, adapter, commands, onSubmitted, o
         <>
           <div className="report-field">
             <label htmlFor={`${uid}-statement`}>整改说明</label>
-            <textarea id={`${uid}-statement`} value={statement} disabled={submitting} onChange={(event) => setStatement(event.target.value)} />
+            <textarea id={`${uid}-statement`} value={statement} disabled={submitting}
+              aria-invalid={statementInvalid || undefined}
+              aria-describedby={statementInvalid ? `${uid}-statement-error` : undefined}
+              onChange={(event) => { setStatement(event.target.value); setStatementInvalid(false); }} />
+            {statementInvalid && (
+              <p id={`${uid}-statement-error`} className="field-error" role="alert">请填写整改说明，最多 {STATEMENT_MAX} 个字。</p>
+            )}
           </div>
           {submitError && (
             <p className="field-error" role="alert">

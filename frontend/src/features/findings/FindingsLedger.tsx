@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { createWorkspaceQueryClient } from "../../api/workspaceQueryClient";
 import type { ComponentProps } from "react";
 import { mockFindingLedger } from "../../adapters/findingLedger";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   classifyFindingLedgerReadFailure,
   type FindingLedgerAdapter,
@@ -14,7 +14,6 @@ import { useAppMode } from "../../mode";
 import type { FindingCommandAdapter } from "../../adapters/findingCommands";
 import type { FindingEvidenceAdapter } from "../../adapters/findingEvidence";
 import type { FindingSubmitAdapter } from "../../adapters/findingSubmit";
-import { FindingDetailsCore } from "../../components/FindingDetails";
 import { FindingReportFormCore } from "../../components/FindingReportForm";
 import { LedgerQueryForm } from "../../components/LedgerQueryForm";
 import { LedgerTable } from "../../components/LedgerTable";
@@ -49,6 +48,33 @@ interface FindingsLedgerProps {
   /** 读取或提交收到“未登录”时通知应用回到登录页。 */
   onUnauthenticated?: () => void;
 }
+
+type DetailShellProps = Pick<ComponentProps<typeof import("../../components/FindingDetails").FindingDetailsCore>, "onClose" | "error" | "onRetry">;
+
+function DetailShell({ onClose, error, onRetry, failed }: DetailShellProps & { failed?: boolean }) {
+  return (
+    <aside className="detail-panel" aria-label="隐患详情面板">
+      <div className="detail-heading">
+        <h2>隐患详情</h2>
+        <button className="icon-button" type="button" aria-label="关闭详情" onClick={onClose}>×</button>
+      </div>
+      {error || failed ? (
+        <div className="detail-error" role="alert">
+          <p>{error ? findingReadFailureMessage(error, "detail") : "无法载入隐患详情界面。请重新加载页面。"}</p>
+          <button className="button button-subtle" type="button" onClick={error ? onRetry : () => window.location.reload()}>
+            {error ? "重试读取" : "重新加载页面"}
+          </button>
+        </div>
+      ) : <p className="detail-state" role="status">正在载入隐患详情…</p>}
+    </aside>
+  );
+}
+
+// Only replace a failed module import; do not catch errors thrown by the view or the data request.
+const FindingDetailsCore = lazy(() => import("../../components/FindingDetails").then(
+  ({ FindingDetailsCore }) => ({ default: FindingDetailsCore }),
+  () => ({ default: (props: DetailShellProps) => <DetailShell {...props} failed /> }),
+));
 
 const firstPage: PageResult<FindingRecord> = {
   items: [],
@@ -208,6 +234,8 @@ function FindingsLedgerBody({
   }
 
   /** 独立标签页里“关闭”：能关就关；不是脚本打开的标签页关不掉，就退回台账。 */
+  function retryDetail() { setDetailRefreshKey((value) => value + 1); }
+
   function closeTab() {
     closeCurrentTab();
     navigate(path, true);
@@ -352,26 +380,28 @@ function FindingsLedgerBody({
       )}
 
       {selectedFindingId && !reporting && (
-        <FindingDetailsCore
-          Fields={presentation?.Fields}
-          Actions={presentation?.Actions}
-          definition={publishedDetailBlocked ? null : detailSnapshot.definition}
-          finding={publishedDetailBlocked ? null : detail}
-          loading={!publishedDetailBlocked && detailLoading}
-          error={publishedDetailBlocked ? listError : detailError}
-          onClose={closeTab}
-          onRetry={() => setDetailRefreshKey((value) => value + 1)}
-          commandAdapter={commandAdapter}
-          evidenceAdapter={evidenceAdapter}
-          onOpenRelated={(id) => openInNewTab(`${path}?tab=1&caseId=${encodeURIComponent(id)}`)}
-          {...(submitAdapter ? { onCreateRelated: (record: FindingRecord) => openReport({ id: record.id, code: record.code }) } : {})}
-          onForbidden={() => { setDetailSnapshot({ record: null, definition: null }); setDetailError("forbidden"); }}
-          onCommandChanged={() => {
-            setDetailRefreshKey((value) => value + 1);
-            setRefreshKey((value) => value + 1);
-          }}
-          onUnauthenticated={onUnauthenticated}
-        />
+        <Suspense fallback={<DetailShell onClose={closeTab} error={publishedDetailBlocked ? listError : detailError} onRetry={retryDetail} />}>
+          <FindingDetailsCore
+            Fields={presentation?.Fields}
+            Actions={presentation?.Actions}
+            definition={publishedDetailBlocked ? null : detailSnapshot.definition}
+            finding={publishedDetailBlocked ? null : detail}
+            loading={!publishedDetailBlocked && detailLoading}
+            error={publishedDetailBlocked ? listError : detailError}
+            onClose={closeTab}
+            onRetry={retryDetail}
+            commandAdapter={commandAdapter}
+            evidenceAdapter={evidenceAdapter}
+            onOpenRelated={(id) => openInNewTab(`${path}?tab=1&caseId=${encodeURIComponent(id)}`)}
+            {...(submitAdapter ? { onCreateRelated: (record: FindingRecord) => openReport({ id: record.id, code: record.code }) } : {})}
+            onForbidden={() => { setDetailSnapshot({ record: null, definition: null }); setDetailError("forbidden"); }}
+            onCommandChanged={() => {
+              setDetailRefreshKey((value) => value + 1);
+              setRefreshKey((value) => value + 1);
+            }}
+            onUnauthenticated={onUnauthenticated}
+          />
+        </Suspense>
       )}
     </div>
   );
