@@ -4,6 +4,7 @@ on:
     paths:
       - 'backend/**'
       - 'tools/ledger-configuration/**'
+      - 'tools/studio-authorization/**'
       - '.github/workflows/ledger-configuration-ci.yml'
       - 'pom.xml'
   push:
@@ -11,6 +12,7 @@ on:
     paths:
       - 'backend/**'
       - 'tools/ledger-configuration/**'
+      - 'tools/studio-authorization/**'
       - '.github/workflows/ledger-configuration-ci.yml'
       - 'pom.xml'
   workflow_dispatch:
@@ -58,3 +60,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f backend/src/main/resources/db/operator/V37-runtime-grants.sql
       - name: Verify permissions, version history, concurrency and tenant isolation
         run: ./mvnw -B -ntp -pl backend -am test -Dtest=LedgerConfigurationServiceTest,LedgerConfigurationPostgresTest,RuntimeLedger*Test -Dsurefire.failIfNoSpecifiedTests=false
+      - name: Verify Studio access separation in its own disposable database
+        run: |
+          createdb --maintenance-db="$PGDATABASE" msf_studio_auth_test
+          psql -d msf_studio_auth_test -f tools/studio-authorization/verify-pg18.sql
