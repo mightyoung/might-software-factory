@@ -61,6 +61,95 @@ class LedgerConfigurationPostgresTest {
         })).isInstanceOf(org.jooq.exception.DataAccessException.class);
         assertThat(repository.versions(tenant, key).getFirst().definition()).isEqualTo(complete());
     }
+    @Test void historicalDefinitionCanBeSavedAsAnIndependentUnpublishedLedger() {
+        String targetKey = key + "_copy";
+        Field quantity = new Field("quantity", "数量", "number", true);
+        Field note = new Field("note", "备注", "text", false);
+        var historical = new Definition("原台账", List.of(quantity, note), List.of("note", "quantity"), List.of("quantity"));
+        var latest = new Definition("源台账新版", List.of(note, new Field("quantity", "新数量", "number", true)),
+                List.of("quantity", "note"), List.of("note"));
+        tx.execute(status -> repository.save(tenant, actor, key, new SaveRequest(UUID.randomUUID(), 0L, historical)));
+        tx.execute(status -> repository.publish(tenant, actor, key, new PublishRequest(1L, 1L, null)));
+        tx.execute(status -> repository.save(tenant, actor, key, new SaveRequest(UUID.randomUUID(), 1L, latest)));
+        var originalHistory = repository.versions(tenant, key);
+        assertThat(originalHistory).extracting(Snapshot::version).containsExactly(2L, 1L);
+        assertThat(originalHistory.getFirst().definition()).isEqualTo(latest);
+        assertThat(originalHistory.getFirst().publishedVersion()).isEqualTo(1L);
+
+        var selected = originalHistory.getLast().definition();
+        // The copy UI submits the historical definition as a normal new-key save, not a same-ledger restore.
+        var copied = new Definition("独立副本", selected.fields(), selected.listFields(), selected.queryFields());
+        var saveCopy = new SaveRequest(UUID.randomUUID(), 0L, copied);
+        var created = tx.execute(status -> repository.save(tenant, actor, targetKey, saveCopy));
+        assertThat(created.key()).isEqualTo(targetKey);
+        assertThat(created.version()).isEqualTo(1L);
+        assertThat(created.definition()).isEqualTo(new Definition("独立副本", historical.fields(),
+                historical.listFields(), historical.queryFields()));
+        assertThat(created.publishedVersion()).isNull();
+        assertThat(created.sourceVersion()).isNull();
+        var replayed = tx.execute(status -> repository.save(tenant, actor, targetKey, saveCopy));
+        assertThat(replayed).isEqualTo(created);
+        assertThat(repository.versions(tenant, targetKey)).containsExactly(created);
+        assertThat(repository.versions(tenant, key)).isEqualTo(originalHistory);
+
+        var revisedCopy = new Definition("副本新版", copied.fields(), copied.listFields(), copied.queryFields());
+        tx.execute(status -> repository.save(tenant, actor, targetKey, new SaveRequest(UUID.randomUUID(), 1L, revisedCopy)));
+        var targetHistory = repository.versions(tenant, targetKey);
+        assertThat(targetHistory).extracting(Snapshot::version).containsExactly(2L, 1L);
+        assertThat(targetHistory.getFirst().publishedVersion()).isNull();
+        assertThat(targetHistory.getLast()).isEqualTo(created);
+        assertThat(repository.versions(tenant, key)).isEqualTo(originalHistory);
+    }
+    @Test void oldOmittedWorkflowRequestReplaysAfterGraphVersionsAndGraphRestore() {
+        final String legacyDefinition = """
+                {"name":"采购","fields":[{"key":"quantity","label":"数量","type":"number","required":true}],
+                 "listFields":["quantity"],"queryFields":["quantity"]}
+                """;
+        final UUID legacyId = UUID.randomUUID();
+        final String legacyPayload = """
+                {"requestId":"%s","expectedVersion":0,"definition":%s}
+                """.formatted(legacyId, legacyDefinition);
+        tx.execute(status -> {
+            dsl.fetchValue("select set_config('app.tenant_id',?,true)", tenant.toString());
+            dsl.execute("insert into public.ledger_configuration(tenant_id,configuration_key) values (?,?)", tenant, key);
+            dsl.execute("""
+                    insert into public.ledger_configuration_snapshot
+                    (tenant_id,configuration_key,version,request_id,request_payload,definition,actor_member_id)
+                    values (?,?,1,?,cast(? as jsonb),cast(? as jsonb),?)
+                    """, tenant, key, legacyId, legacyPayload, legacyDefinition, actor);
+            dsl.execute("update public.ledger_configuration set latest_version=1 where tenant_id=? and configuration_key=?", tenant, key);
+            assertThat(repository.publish(tenant, actor, key, new PublishRequest(1L, 1L, null)).publishedVersion()).isEqualTo(1L);
+
+            var graph = LedgerConfigurationWorkflowTest.withWorkflow(LedgerConfigurationWorkflowTest.linear());
+            var saveGraph = new SaveRequest(UUID.randomUUID(), 1L, graph);
+            assertThat(repository.save(tenant, actor, key, saveGraph).definition()).isEqualTo(graph);
+            assertThat(repository.save(tenant, actor, key, saveGraph).version()).isEqualTo(2L);
+            assertThat(repository.publish(tenant, actor, key, new PublishRequest(2L, 2L, 1L)).publishedVersion()).isEqualTo(2L);
+            var incomplete = LedgerConfigurationWorkflowTest.withWorkflow(new Workflow(graph.workflow().nodes(), List.of()));
+            repository.save(tenant, actor, key, new SaveRequest(UUID.randomUUID(), 2L, incomplete));
+            assertThatThrownBy(() -> repository.publish(tenant, actor, key, new PublishRequest(3L, 3L, 2L)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var restored = repository.restore(tenant, actor, key, new RestoreRequest(UUID.randomUUID(), 3L, 2L));
+            assertThat(restored.definition()).isEqualTo(graph);
+            assertThat(restored.sourceVersion()).isEqualTo(2L);
+            assertThat(restored.publishedVersion()).isEqualTo(2L);
+            var copy = repository.save(tenant, actor, key + "_flow_copy", new SaveRequest(UUID.randomUUID(), 0L, restored.definition()));
+            assertThat(copy.definition()).isEqualTo(graph);
+            assertThat(copy.publishedVersion()).isNull();
+
+            var legacy = new SaveRequest(legacyId, 0L, complete());
+            var replayed = repository.save(tenant, actor, key, legacy);
+            assertThat(replayed.version()).isEqualTo(1L);
+            assertThat(replayed.definition()).isEqualTo(complete());
+            assertThat(replayed.publishedVersion()).isEqualTo(2L);
+            assertThatThrownBy(() -> repository.save(tenant, actor, key, new SaveRequest(legacyId, 0L, graph)))
+                    .isInstanceOfSatisfying(LedgerConfigurationException.class,
+                            conflict -> assertThat(conflict.reason()).isEqualTo(LedgerConfigurationException.Reason.REQUEST_CONFLICT));
+            assertThat(repository.versions(tenant, key)).extracting(Snapshot::version).containsExactly(4L, 3L, 2L, 1L);
+            status.setRollbackOnly();
+            return null;
+        });
+    }
     @Test void twoEditorsCompeteForOneExpectedVersion() throws Exception {
         tx.execute(status -> repository.save(tenant, actor, key, new SaveRequest(UUID.randomUUID(), 0L, complete())));
         CountDownLatch start = new CountDownLatch(1);
@@ -82,37 +171,6 @@ class LedgerConfigurationPostgresTest {
                     .containsExactlyInAnyOrder(true, false);
         }
         assertThat(repository.versions(tenant, key)).extracting(Snapshot::version).containsExactly(2L, 1L);
-    }
-
-    @Test void workflowSnapshotsReplayPublishAndRestoreWithoutChangingLegacyReceipts() {
-        UUID legacyRequest = UUID.randomUUID();
-        String legacyPayload = "{\"requestId\":\"" + legacyRequest + "\",\"expectedVersion\":0,\"definition\":"
-                + JsonMapper.builder().build().writeValueAsString(complete()) + "}";
-        tx.execute(status -> {
-            dsl.fetchValue("select set_config('app.tenant_id',?,true)", tenant.toString());
-            dsl.execute("insert into public.ledger_configuration(tenant_id,configuration_key,latest_version) values (?,?,1)", tenant, key);
-            dsl.execute("insert into public.ledger_configuration_snapshot(tenant_id,configuration_key,version,request_id,request_payload,definition,actor_member_id)"
-                    + " values (?,?,1,?,cast(? as jsonb),cast(? as jsonb),?)", tenant, key, legacyRequest, legacyPayload,
-                    JsonMapper.builder().build().writeValueAsString(complete()), actor);
-            return null;
-        });
-        assertThat(tx.execute(status -> repository.save(tenant, actor, key, new SaveRequest(legacyRequest, 0L, complete()))).version()).isEqualTo(1);
-        Definition graph = LedgerConfigurationWorkflowTest.withWorkflow(LedgerConfigurationWorkflowTest.linear());
-        SaveRequest graphSave = new SaveRequest(UUID.randomUUID(), 1L, graph);
-        Snapshot two = tx.execute(status -> repository.save(tenant, actor, key, graphSave));
-        assertThat(two.definition()).isEqualTo(graph);
-        assertThat(tx.execute(status -> repository.save(tenant, actor, key, graphSave)).version()).isEqualTo(2);
-        assertThat(tx.execute(status -> repository.publish(tenant, actor, key, new PublishRequest(2L, 2L, null))).publishedVersion()).isEqualTo(2);
-        Definition disconnected = LedgerConfigurationWorkflowTest.withWorkflow(new Workflow(graph.workflow().nodes(), List.of()));
-        tx.execute(status -> repository.save(tenant, actor, key, new SaveRequest(UUID.randomUUID(), 2L, disconnected)));
-        assertThatThrownBy(() -> tx.execute(status -> repository.publish(tenant, actor, key, new PublishRequest(3L, 3L, 2L))))
-                .isInstanceOf(IllegalArgumentException.class);
-        Snapshot restoredGraph = tx.execute(status -> repository.restore(tenant, actor, key, new RestoreRequest(UUID.randomUUID(), 3L, 2L)));
-        assertThat(restoredGraph.definition()).isEqualTo(graph);
-        assertThat(restoredGraph.publishedVersion()).isEqualTo(2);
-        Snapshot restoredLegacy = tx.execute(status -> repository.restore(tenant, actor, key, new RestoreRequest(UUID.randomUUID(), 4L, 1L)));
-        assertThat(restoredLegacy.definition().workflow()).isNull();
-        assertThat(repository.versions(tenant, key)).extracting(Snapshot::version).containsExactly(5L, 4L, 3L, 2L, 1L);
     }
 
 }

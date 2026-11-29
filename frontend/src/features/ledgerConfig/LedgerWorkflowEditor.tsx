@@ -1,3 +1,4 @@
+import { randomUuid } from "../../domain/randomUuid";
 import { Button } from "@astryxdesign/core/Button";
 import { useRef, useState, type PointerEvent } from "react";
 import type { LedgerConfiguration } from "./model";
@@ -23,7 +24,7 @@ export function LedgerWorkflowEditor({
 }: {
   workflow: Workflow;
   disabled: boolean;
-  onChange: (workflow: Workflow) => void;
+  onChange?: (workflow: Workflow) => void;
 }) {
   const [selectedId, setSelectedId] = useState("start");
   const [preview, setPreview] = useState<{
@@ -34,6 +35,7 @@ export function LedgerWorkflowEditor({
   const canvas = useRef<HTMLDivElement>(null);
   const drag = useRef<{
     id: string;
+    pointerId: number;
     x: number;
     y: number;
   } | null>(null);
@@ -49,13 +51,13 @@ export function LedgerWorkflowEditor({
   const connected =
     order.length === workflow.nodes.length &&
     order.at(-1)?.kind === "end" &&
+    order.slice(1, -1).every((node) => node.kind === "step") &&
     workflow.edges.length === order.length - 1;
-  for (const node of workflow.nodes) {
-    if (!order.includes(node)) order.push(node);
-  }
+  const routeLocked = disabled || !connected;
   const displayNodes =
     !disabled && preview ? patchNode(preview, preview.id) : workflow.nodes;
-  const index = order.findIndex((node) => node.id === selected?.id);
+  const index = order.indexOf(selected);
+  const canEditStep = !routeLocked && selected?.kind === "step";
 
   function patchNode(patch: Partial<Node>, id: string) {
     return workflow.nodes.map((node) =>
@@ -64,10 +66,11 @@ export function LedgerWorkflowEditor({
   }
   function update(patch: Partial<Node>, id = selected?.id) {
     if (disabled || !id) return;
-    onChange({ ...workflow, nodes: patchNode(patch, id) });
+    onChange?.({ ...workflow, nodes: patchNode(patch, id) });
   }
   function route(nodes: Node[]) {
-    onChange({
+    onChange?.({
+      ...workflow,
       nodes,
       edges: nodes
         .slice(1)
@@ -75,27 +78,25 @@ export function LedgerWorkflowEditor({
     });
   }
   function insert() {
-    if (disabled || workflow.nodes.length >= 32) return;
+    if (routeLocked || workflow.nodes.length >= 32) return;
     const position = selected?.kind === "end" ? index : index + 1;
     const nodes = [...order];
     const before = nodes[position - 1];
     const after = nodes[position];
-    const x = Math.round(((before?.x ?? 0) + (after?.x ?? 1000)) / 2);
-    const y = Math.round(((before?.y ?? 500) + (after?.y ?? 500)) / 2);
-    nodes.splice(Math.max(0, position), 0, {
-      id: "step_" + crypto.randomUUID().replaceAll("-", ""),
+    const node: Node = {
+      id: "step_" + randomUuid().replaceAll("-", ""),
       kind: "step",
       label: "办理",
-      x,
-      y,
-    });
+      x: Math.round((before.x + after.x) / 2),
+      y: Math.round((before.y + after.y) / 2),
+    };
+    nodes.splice(position, 0, node);
     route(nodes);
-    setSelectedId(nodes[Math.max(0, position)].id);
+    setSelectedId(node.id);
   }
   function move(offset: number) {
     if (
-      disabled ||
-      selected?.kind !== "step" ||
+      !canEditStep ||
       index + offset <= 0 ||
       index + offset >= order.length - 1
     )
@@ -112,13 +113,14 @@ export function LedgerWorkflowEditor({
   }
   function dragNode(event: PointerEvent<HTMLButtonElement>, commit = false) {
     const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId) return;
     const rect = canvas.current?.getBoundingClientRect();
     const node = workflow.nodes.find((node) => node.id === current?.id);
     if (commit) {
       drag.current = null;
       setPreview(null);
     }
-    if (disabled || !current || !node || !rect?.width || !rect.height) return;
+    if (disabled || !node || !rect?.width || !rect.height) return;
     const dx = event.clientX - current.x;
     const dy = event.clientY - current.y;
     const point = {
@@ -130,6 +132,12 @@ export function LedgerWorkflowEditor({
     } else {
       setPreview({ id: node.id, ...point });
     }
+  }
+
+  function cancelDrag(event?: PointerEvent<HTMLButtonElement>) {
+    if (event && drag.current?.pointerId !== event.pointerId) return;
+    drag.current = null;
+    setPreview(null);
   }
 
   return (
@@ -182,19 +190,18 @@ export function LedgerWorkflowEditor({
             }}
             onPointerDown={(event) => {
               setSelectedId(node.id);
-              if (disabled || event.button !== 0) return;
+              if (disabled || event.button !== 0 || drag.current) return;
               drag.current = {
                 id: node.id,
+                pointerId: event.pointerId,
                 x: event.clientX,
                 y: event.clientY,
               };
               event.currentTarget.setPointerCapture?.(event.pointerId);
             }}
             onPointerMove={dragNode}
-            onPointerCancel={() => {
-              drag.current = null;
-              setPreview(null);
-            }}
+            onPointerCancel={cancelDrag}
+            onLostPointerCapture={cancelDrag}
             onPointerUp={(event) => dragNode(event, true)}
           >
             {node.label || "未命名"}
@@ -256,7 +263,8 @@ export function LedgerWorkflowEditor({
           isDisabled={disabled}
           onClick={() => {
             if (!disabled) {
-              onChange(defaultWorkflow());
+              cancelDrag();
+              onChange?.(defaultWorkflow());
               setSelectedId("start");
             }
           }}
@@ -264,29 +272,27 @@ export function LedgerWorkflowEditor({
         <Button
           label="插入办理节点"
           variant="secondary"
-          isDisabled={disabled || workflow.nodes.length >= 32}
+          isDisabled={routeLocked || workflow.nodes.length >= 32}
           onClick={insert}
         />
         <Button
           label="提前办理"
           variant="secondary"
-          isDisabled={disabled || selected?.kind !== "step" || index <= 1}
+          isDisabled={!canEditStep || index <= 1}
           onClick={() => move(-1)}
         />
         <Button
           label="延后办理"
           variant="secondary"
-          isDisabled={
-            disabled || selected?.kind !== "step" || index >= order.length - 2
-          }
+          isDisabled={!canEditStep || index >= order.length - 2}
           onClick={() => move(1)}
         />
         <Button
           label="删除办理节点"
           variant="secondary"
-          isDisabled={disabled || selected?.kind !== "step"}
+          isDisabled={!canEditStep}
           onClick={() => {
-            if (!disabled && selected?.kind === "step") {
+            if (canEditStep) {
               route(order.filter((node) => node.id !== selected.id));
               setSelectedId("start");
             }

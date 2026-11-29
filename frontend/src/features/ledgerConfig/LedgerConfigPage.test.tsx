@@ -6,8 +6,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { RouteLink } from "../../routing/router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RouteLeaveProvider, RouteLink } from "../../routing/router";
 import { ApiError } from "../../api/httpClient";
 import { LedgerConfigPage } from "./LedgerConfigPage";
 import {
@@ -43,12 +43,231 @@ function adapter(): LedgerConfigAdapter {
     publish: vi.fn().mockResolvedValue({ ...first, publishedVersion: 1 }),
   };
 }
+beforeEach(() => {
+  // jsdom lacks the native top-layer methods; browser CI verifies actual modality and focus.
+  Object.defineProperties(HTMLDialogElement.prototype, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.setAttribute("open", ""); } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.removeAttribute("open"); } },
+  });
+});
 afterEach(() => {
   cleanup();
+  Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+  Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
   vi.restoreAllMocks();
 });
 
 describe("LedgerConfigPage", () => {
+  it("guards workflow-only changes and resets local selection when reloading the same version", async () => {
+    const api = adapter();
+    render(<LedgerConfigPage adapter={api} canManage canPublish onUnauthenticated={vi.fn()} />);
+    const entry = await screen.findByRole("button", { name: /采购申请/ });
+    fireEvent.click(entry);
+    await waitFor(() => expect(screen.getByLabelText("台账名称")).toHaveValue("采购申请"));
+    const editor = within(await screen.findByRole("region", { name: "流程设计" }));
+    await waitFor(() => expect(editor.getByRole("button", { name: "插入办理节点" })).not.toBeDisabled());
+    fireEvent.click(editor.getByRole("button", { name: "插入办理节点" }));
+    expect(editor.getByLabelText("节点名称")).toHaveValue("办理");
+    fireEvent.click(entry);
+    const confirmation = () => screen.queryByRole("alertdialog", { name: "放弃未保存的修改？" });
+    const cancel = await screen.findByRole("button", { name: "继续编辑" });
+    fireEvent.click(cancel);
+    await waitFor(() => expect(confirmation()).not.toBeInTheDocument());
+    expect(editor.getByLabelText("节点名称")).toHaveValue("办理");
+    expect(api.versions).toHaveBeenCalledTimes(1);
+    expect(api.save).not.toHaveBeenCalled();
+    fireEvent.click(entry);
+    const discard = await screen.findByRole("button", { name: "放弃并切换" });
+    fireEvent.click(discard);
+    await waitFor(() => expect(confirmation()).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("节点名称")).toHaveValue("登记"));
+    expect(api.versions).toHaveBeenCalledTimes(2);
+    expect(api.save).not.toHaveBeenCalled();
+  });
+
+  it("copies a saved historical version into an independent first draft", async () => {
+    const api = adapter();
+    const historical = {
+      ...first,
+      definition: {
+        ...first.definition,
+        workflow: {
+          nodes: [
+            { id: "start", kind: "start", label: "登记", x: 0, y: 0 },
+            { id: "end", kind: "end", label: "完成", x: 1000, y: 1000 },
+          ],
+          edges: [{ from: "start", to: "end" }],
+        },
+      },
+    } satisfies ConfigurationSnapshot;
+    const second = {
+      ...first,
+      version: 2,
+      publishedVersion: 2,
+      definition: { ...first.definition, name: "新版采购" },
+    };
+    vi.mocked(api.versions).mockResolvedValue([second, historical]);
+    vi.mocked(api.save).mockImplementation(async (key, definition) => ({
+      ...first,
+      key,
+      definition,
+    }));
+    render(
+      <LedgerConfigPage
+        adapter={api}
+        canManage
+        canPublish
+        onUnauthenticated={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+    fireEvent.change(await screen.findByLabelText("台账名称"), {
+      target: { value: "未保存的更改" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "复制版本 1为新台账" }));
+    fireEvent.click(within(await screen.findByRole("alertdialog", { name: "放弃未保存的修改？" })).getByRole("button", { name: "放弃并切换" }));
+    expect(
+      screen.getByText(/已从台账 采购申请（purchase）的版本 1/),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("台账标识")).toHaveValue("");
+    expect(screen.getByLabelText("台账名称")).toHaveValue("采购申请副本");
+    expect(
+      screen.queryByRole("region", { name: "版本历史" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发布当前版本" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.change(screen.getByLabelText("台账标识"), {
+      target: { value: "purchase_copy" },
+    });
+    fireEvent.change(screen.getByLabelText("字段名称"), {
+      target: { value: "复制数量" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await screen.findByText("已保存草稿版本 1。");
+    expect(api.save).toHaveBeenCalledWith(
+      "purchase_copy",
+      {
+        ...historical.definition,
+        name: "采购申请副本",
+        fields: [{ ...first.definition.fields[0], label: "复制数量" }],
+      },
+      0,
+      expect.any(String),
+    );
+    expect(first.definition.fields[0]?.label).toBe("数量");
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(screen.queryByText(/已从台账/)).not.toBeInTheDocument();
+  });
+  it("retries a copy whose result is unknown without changing destination or request ID", async () => {
+    const a = adapter();
+    vi.mocked(a.save)
+      .mockRejectedValueOnce(new ApiError(0, "NETWORK", null, true))
+      .mockResolvedValueOnce({
+        ...first, key: "purchase_copy", version: 1, publishedVersion: null,
+      });
+    render(<LedgerConfigPage adapter={a} canManage canPublish onUnauthenticated={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "复制版本 1为新台账" }));
+    const key = screen.getByLabelText("台账标识");
+    fireEvent.change(key, { target: { value: "purchase_copy" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await screen.findByText(/操作未确认成功/);
+    expect(key).toBeDisabled();
+    expect(key).toHaveValue("purchase_copy");
+    fireEvent.click(screen.getByRole("button", { name: "重试原操作" }));
+    await waitFor(() => expect(a.save).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(a.save).mock.calls[0]).toEqual(vi.mocked(a.save).mock.calls[1]);
+    expect(a.publish).not.toHaveBeenCalled();
+  });
+  it("keeps a dirty source when copying is cancelled and rejects its existing key", async () => {
+    const api = adapter();
+    vi.mocked(api.list).mockResolvedValue([
+      { ...first, latestVersion: 1 },
+      {
+        ...first,
+        key: "existing",
+        definition: { ...first.definition, name: "已有台账" },
+        latestVersion: 1,
+      },
+    ]);
+    render(
+      <LedgerConfigPage
+        adapter={api}
+        canManage
+        canPublish={false}
+        onUnauthenticated={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+    fireEvent.change(await screen.findByLabelText("台账名称"), {
+      target: { value: "待保存" },
+    });
+    const nativeConfirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const copy = screen.getByRole("button", { name: "复制版本 1为新台账" });
+    fireEvent.click(copy);
+    const dialog = await screen.findByRole("alertdialog", { name: "放弃未保存的修改？" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑" }));
+    expect(screen.getByLabelText("台账名称")).toHaveValue("待保存");
+    expect(screen.getByLabelText("台账标识")).toHaveValue("purchase");
+    expect(api.save).not.toHaveBeenCalled();
+    expect(nativeConfirm).not.toHaveBeenCalled();
+    fireEvent.click(copy);
+    fireEvent.click(within(await screen.findByRole("alertdialog", { name: "放弃未保存的修改？" })).getByRole("button", { name: "放弃并切换" }));
+    fireEvent.change(screen.getByLabelText("台账标识"), {
+      target: { value: "purchase" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "新台账必须使用与来源不同的标识。",
+    );
+    fireEvent.change(screen.getByLabelText("台账标识"), {
+      target: { value: "existing" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "新台账标识已存在，请使用其他标识。",
+    );
+    expect(api.save).not.toHaveBeenCalled();
+  });
+  it("preserves the copied input and request identifier after unknown results and key collisions", async () => {
+    const api = adapter();
+    vi.mocked(api.save)
+      .mockRejectedValueOnce(new ApiError(0, "NETWORK", null, true))
+      .mockRejectedValueOnce(new ApiError(409, "VERSION_CONFLICT", null, false))
+      .mockResolvedValueOnce({ ...first, key: "purchase_retry" });
+    render(
+      <LedgerConfigPage
+        adapter={api}
+        canManage
+        canPublish={false}
+        onUnauthenticated={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "复制版本 1为新台账" }));
+    fireEvent.change(screen.getByLabelText("台账标识"), {
+      target: { value: "purchase_copy" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await screen.findByText(/操作未确认成功/);
+    fireEvent.click(screen.getByRole("button", { name: "重试原操作" }));
+    await screen.findByText(/新台账标识已被使用/);
+    expect(screen.getByLabelText("台账标识")).toHaveValue("purchase_copy");
+    expect(screen.getByLabelText("台账名称")).toHaveValue("采购申请副本");
+    expect(vi.mocked(api.save).mock.calls[0]?.[3]).toBe(
+      vi.mocked(api.save).mock.calls[1]?.[3],
+    );
+    fireEvent.change(screen.getByLabelText("台账标识"), {
+      target: { value: "purchase_retry" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await waitFor(() => expect(api.save).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(api.save).mock.calls[2]?.[3]).not.toBe(
+      vi.mocked(api.save).mock.calls[1]?.[3],
+    );
+  });
   it("retries a failed list load without creating a draft version", async () => {
     const api = adapter();
     vi.mocked(api.list).mockRejectedValueOnce(
@@ -84,7 +303,14 @@ describe("LedgerConfigPage", () => {
     fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
     fireEvent.click(await screen.findByRole("button", { name: "比较版本 1" }));
     expect(screen.getByText("配置内容相同。")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "恢复版本 1为新草稿" }));
+    fireEvent.change(screen.getByLabelText("台账名称"), { target: { value: "未保存" } });
+    const restore = screen.getByRole("button", { name: "恢复版本 1为新草稿" });
+    fireEvent.click(restore);
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "继续编辑" }));
+    expect(screen.getByLabelText("台账名称")).toHaveValue("未保存");
+    expect(api.restore).not.toHaveBeenCalled();
+    fireEvent.click(restore);
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "放弃并恢复" }));
     expect(
       await screen.findByText(/已从版本 1 创建新草稿 2/),
     ).toBeInTheDocument();
@@ -132,10 +358,10 @@ describe("LedgerConfigPage", () => {
     const api = adapter();
     const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
     render(
-      <>
+      <RouteLeaveProvider>
         <RouteLink to="/safety/findings">隐患台账</RouteLink>
         <LedgerConfigPage adapter={api} canManage canPublish onUnauthenticated={vi.fn()} />
-      </>,
+      </RouteLeaveProvider>,
     );
     fireEvent.click(await screen.findByRole("button", { name: /采购申请/ }));
     fireEvent.change(await screen.findByLabelText("台账名称"), {
@@ -144,10 +370,20 @@ describe("LedgerConfigPage", () => {
     const departure = new Event("beforeunload", { cancelable: true });
     expect(window.dispatchEvent(departure)).toBe(false);
     fireEvent.click(screen.getByRole("link", { name: "隐患台账" }));
-    expect(ask).toHaveBeenCalledTimes(1);
+    const leave = await screen.findByRole("alertdialog", { name: "离开当前页面？" });
+    expect(leave).toHaveTextContent("配置尚未保存");
+    fireEvent.click(within(leave).getByRole("button", { name: "继续编辑" }));
+    const select = screen.getByRole("button", { name: /采购申请/ });
+    fireEvent.click(select);
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "继续编辑" }));
+    expect(api.versions).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "新建台账" }));
-    expect(ask).toHaveBeenCalledTimes(2);
+    const discard = await screen.findByRole("alertdialog");
+    expect(ask).not.toHaveBeenCalled();
     expect(screen.getByLabelText("台账名称")).toHaveValue("采购申请新版");
+    fireEvent.click(within(discard).getByRole("button", { name: "放弃并切换" }));
+    expect(screen.getByLabelText("台账名称")).toHaveValue("");
+    expect(api.save).not.toHaveBeenCalled();
   });
 
   it.each(["save", "restore", "publish"] as const)(
@@ -224,7 +460,7 @@ describe("LedgerConfigPage", () => {
     const comparison = screen.getByRole("region", { name: "版本比较" });
     expect(within(comparison).getByText("列表字段顺序已变化。")).toBeInTheDocument();
     expect(within(comparison).getByText("查询字段顺序已变化。")).toBeInTheDocument();
-    const orders = within(comparison).getAllByRole("list", { name: /字段顺序/ });
+    const orders = within(comparison).getAllByRole("list");
     expect(orders.map((order) => within(order).getAllByRole("listitem").map(item => item.textContent))).toEqual([
       ["数量（quantity）", "单位（unit）"],
       ["单位（unit）", "数量（quantity）"],
@@ -249,6 +485,9 @@ describe("LedgerConfigPage", () => {
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "恢复版本 1为新草稿" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "复制版本 1为新台账" }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "发布当前版本" }));
     await waitFor(() =>

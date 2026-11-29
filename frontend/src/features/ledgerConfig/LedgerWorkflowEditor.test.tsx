@@ -105,6 +105,23 @@ describe("LedgerWorkflowEditor", () => {
     vi.unstubAllGlobals();
   });
 
+  it("preserves unrelated edges when editing a branched draft", () => {
+    const workflow = defaultWorkflow();
+    workflow.nodes.push({ id: "branch", label: "复核", kind: "step", x: 500, y: 200 });
+    workflow.edges.push({ from: "start", to: "branch" });
+    const onChange = vi.fn();
+    render(<LedgerWorkflowEditor workflow={workflow} disabled={false} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "流程节点 复核" }));
+    for (const name of ["插入办理节点", "提前办理", "延后办理", "删除办理节点"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(button);
+    }
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("节点名称"), { target: { value: "重新复核" } });
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ edges: workflow.edges }));
+  });
+
   it("can explicitly restore a default route for an empty draft", () => {
     const onChange = vi.fn();
     render(
