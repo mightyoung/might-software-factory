@@ -139,6 +139,57 @@ class StudioAccessChangesTest {
         assertTrue(holder.isRollbackOnly());
     }
 
+    @Test
+    void registerAndRetireUseSameScreenAuditIdentityAndDoNotAdvanceMemberEpoch() throws SQLException {
+        var register = update(REGISTER_SCREEN_SQL, 1);
+        var retire = update(RETIRE_SCREEN_SQL, 1);
+        var firstAudit = mock(PreparedStatement.class);
+        var secondAudit = mock(PreparedStatement.class);
+        when(connection.prepareStatement(SCREEN_AUDIT_SQL)).thenReturn(firstAudit, secondAudit);
+        when(firstAudit.executeUpdate()).thenReturn(1);
+        when(secondAudit.executeUpdate()).thenReturn(1);
+        assertTrue(command.changeScreen(scope, proof, "floor", ScreenAction.REGISTER, trace));
+        assertTrue(command.changeScreen(scope, proof, "floor", ScreenAction.RETIRE, trace));
+        verify(register).setObject(1, tenant);
+        verify(retire).setObject(2, tenant);
+        verify(firstAudit).setObject(4, "studio.screen.register");
+        verify(secondAudit).setObject(4, "studio.screen.retire");
+        var auditId = org.mockito.ArgumentCaptor.forClass(UUID.class);
+        verify(firstAudit).setObject(eq(5), auditId.capture());
+        verify(secondAudit).setObject(5, auditId.getValue());
+        verify(connection, never()).prepareStatement(ADVANCE_EPOCH_SQL);
+    }
+
+    @Test
+    void retiredKeyCannotBeRegisteredAgainAndRepeatedRetireDoesNotAudit() throws SQLException {
+        update(RETIRE_SCREEN_SQL, 0);
+        query(KNOWN_SCREEN_SQL, true);
+        assertFalse(command.changeScreen(scope, proof, "floor", ScreenAction.RETIRE, trace));
+        update(REGISTER_SCREEN_SQL, 0);
+        query(StudioScopedAuthorization.ACTIVE_SCREEN_SQL, false);
+        assertThrows(StudioPublicationPolicy.Forbidden.class,
+                () -> command.changeScreen(scope, proof, "floor", ScreenAction.REGISTER, trace));
+        verify(connection, never()).prepareStatement(SCREEN_AUDIT_SQL);
+        assertTrue(holder.isRollbackOnly());
+    }
+
+    @Test
+    void dedicatedManagerAuthorizationBindsTheVerifiedMemberAndDeniesBeforeScreenAccess() throws SQLException {
+        var sql = mock(PreparedStatement.class);
+        var rows = mock(ResultSet.class);
+        when(connection.prepareStatement(StudioAccessManager.MANAGER_SQL)).thenReturn(sql);
+        when(sql.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getObject(1)).thenReturn(false);
+        var secured = new StudioAccessChanges(source, boundaries, human, new StudioAccessManager(boundaries));
+        assertThrows(StudioPublicationPolicy.Forbidden.class,
+                () -> secured.changeScreen(scope, proof, "floor", ScreenAction.REGISTER, trace));
+        verify(sql).setObject(1, tenant);
+        verify(sql).setObject(2, caller);
+        verify(connection, never()).prepareStatement(REGISTER_SCREEN_SQL);
+        assertTrue(holder.isRollbackOnly());
+    }
+
     private PreparedStatement update(String sql, int changes) throws SQLException {
         var prepared = mock(PreparedStatement.class);
         when(connection.prepareStatement(sql)).thenReturn(prepared);
