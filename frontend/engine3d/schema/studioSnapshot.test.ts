@@ -117,3 +117,31 @@ test("rejects non-box targets, duplicates, excess bindings, invalid faces, URLs 
     [{ ...binding, sourceRef: "rtsp://camera.invalid/feed" }], [{ ...binding, password: "invalid-fixture" }],
   ]) assert.throws(() => parseStudioSnapshot(JSON.stringify({ ...snapshot, scene: faceScene, videoSurfaces: reference })));
 });
+
+const floorVideo = { mode: "floor", x: -3.25, y: 0, z: 7, width: 6, height: 4, yaw: -180 } as const;
+test("world video geometry round trips through both offline formats, including with box bindings", async () => {
+  const raw = JSON.stringify({ ...snapshot, scene: faceScene, videoSurfaces: [binding], sceneVideoPlacement: floorVideo });
+  const parsed = parseStudioSnapshot(raw);
+  assert.deepEqual(parsed.sceneVideoPlacement, floorVideo);
+  const plan = new FloorplanDraft();
+  plan.restore(parsed.floorplan);
+  const exported = serializeStudioSnapshot(parsed.scene, plan.snapshot(), [], undefined, parsed.videoSurfaces,
+    parsed.sceneVideoPlacement);
+  const restored = await parsePlayerSnapshot(await createPlayerSnapshot(exported));
+  assert.deepEqual(restored.sceneVideoPlacement, floorVideo);
+  assert.deepEqual(restored.videoSurfaces, [binding]);
+  assert.equal(Object.hasOwn(parseStudioSnapshot(JSON.stringify(snapshot)), "sceneVideoPlacement"), false);
+  const upright = { ...floorVideo, mode: "upright", y: 10, height: 20 };
+  assert.deepEqual(parseStudioSnapshot(JSON.stringify({ ...snapshot, sceneVideoPlacement: upright })).sceneVideoPlacement, upright);
+});
+
+test("world video geometry rejects extra fields, non-finite coordinates and invalid elevation", () => {
+  for (const placement of [
+    null, [], { ...floorVideo, sourceRef: binding.sourceRef }, { ...floorVideo, url: "blob:example" },
+    { ...floorVideo, mode: "device" }, { ...floorVideo, x: "5" }, { ...floorVideo, x: 10.0001 },
+    { ...floorVideo, yaw: -180.1 }, { ...floorVideo, y: 0.001 }, { ...floorVideo, height: 0.19 },
+    { ...floorVideo, mode: "upright", y: 1.99 }, { ...floorVideo, mode: "upright", y: 10.1 },
+  ]) assert.throws(() => parseStudioSnapshot(JSON.stringify({ ...snapshot, sceneVideoPlacement: placement })));
+  const raw = JSON.stringify({ ...snapshot, sceneVideoPlacement: floorVideo }).replace('"z":7', '"z":1e400');
+  assert.throws(() => parseStudioSnapshot(raw));
+});

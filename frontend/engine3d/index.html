@@ -109,7 +109,7 @@
         </div>
         <details class="surface-preview">
           <summary>场景视频预览</summary>
-          <p>可贴在设备表面，也可在三维场景中独立竖放或覆盖地面。坐标和尺寸单位为米，旋转单位为度。文件仅在当前页面播放，不上传，不写入草稿或放映文件。</p>
+          <p>可贴在设备表面，也可在三维场景中独立竖放或覆盖地面。坐标和尺寸单位为米，旋转单位为度。可将一个地面或竖向位置记入草稿；视频文件仅在当前页面播放，不上传、不保存。</p>
           <form id="surface-preview" class="floorplan-controls">
             <label>放置方式 <select id="surface-mode"><option value="device">设备贴面</option><option value="floor">地面覆盖</option><option value="upright">场景竖放</option></select></label>
             <label>贴面设备 <select id="surface-device" required></select></label>
@@ -118,15 +118,18 @@
               <option value="+X">右面 (+X)</option><option value="-X">左面 (-X)</option>
               <option value="+Y">顶面 (+Y)</option><option value="-Y">底面 (-Y)</option>
             </select></label>
-            <label hidden>X 坐标 <input id="surface-x" type="number" min="-10" max="10" step="0.1" value="0" required disabled></label>
-            <label hidden>Z 坐标 <input id="surface-z" type="number" min="-10" max="10" step="0.1" value="0" required disabled></label>
-            <label hidden>中心高度 <input id="surface-y" type="number" min="0" max="10" step="0.1" value="2" required disabled></label>
-            <label hidden>宽度 <input id="surface-width" type="number" min="0.2" max="20" step="0.1" value="4" required disabled></label>
-            <label hidden>高度 / 地面进深 <input id="surface-height" type="number" min="0.2" max="20" step="0.1" value="3" required disabled></label>
-            <label hidden>水平旋转 <input id="surface-yaw" type="number" min="-180" max="180" step="1" value="0" required disabled></label>
+            <label hidden>X 坐标 <input id="surface-x" type="number" min="-10" max="10" step="any" value="0" required disabled></label>
+            <label hidden>Z 坐标 <input id="surface-z" type="number" min="-10" max="10" step="any" value="0" required disabled></label>
+            <label hidden>中心高度 <input id="surface-y" type="number" min="0" max="10" step="any" value="2" required disabled></label>
+            <label hidden>宽度 <input id="surface-width" type="number" min="0.2" max="20" step="any" value="4" required disabled></label>
+            <label hidden>高度 / 地面进深 <input id="surface-height" type="number" min="0.2" max="20" step="any" value="3" required disabled></label>
+            <label hidden>水平旋转 <input id="surface-yaw" type="number" min="-180" max="180" step="any" value="0" required disabled></label>
             <label>本地视频 <input id="surface-file" type="file" accept=".mp4,.webm,video/mp4,video/webm" required></label>
             <button id="surface-apply" type="submit">应用视频</button>
             <button id="surface-stop" type="button" disabled>停止视频</button>
+            <button id="surface-save-placement" type="button" hidden disabled>记入草稿</button>
+            <button id="surface-clear-placement" type="button" hidden disabled>移除已保存位置</button>
+            <span id="surface-placement-status" role="status"></span>
             <span id="surface-status" role="status">请选择本地视频。</span>
           </form>
         </details>

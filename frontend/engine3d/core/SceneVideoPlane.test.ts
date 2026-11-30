@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Scene, Texture, Vector3 } from "three";
-import { createSceneVideoPlane, validSceneVideoPlane } from "./SceneVideoPlane.ts";
+import { createSceneVideoPlane } from "./SceneVideoPlane.ts";
+import { validSceneVideoPlane } from "../schema/sceneVideoPlacement.ts";
 
 const placement = { mode: "floor", x: -3, y: 0, z: 4, width: 6, height: 4, yaw: 90 } as const;
 

@@ -1,4 +1,5 @@
-import { createSceneVideoPlane, validSceneVideoPlane, type SceneVideoPlacement } from "./SceneVideoPlane.ts";
+import { createSceneVideoPlane } from "./SceneVideoPlane.ts";
+import { validSceneVideoPlane, type SceneVideoPlacement } from "../schema/sceneVideoPlacement.ts";
 import { createBoxVideoSurface, type BoxVideoFace } from "./BoxVideoSurface.ts";
 import { paintPreviewThumbnail } from "./thumbnail.ts";
 import { createVisualReferenceSlot, type ReferencePoint } from "./visualReference.ts";

@@ -17,6 +17,29 @@ class StudioDraftDecoderTest {
             """;
 
 
+    @Test void sceneVideoPlacementPreservesGeometryAndRejectsInvalidConfigurations() {
+        var floor = "{\"mode\":\"floor\",\"x\":-10,\"y\":-0.0,\"z\":10,\"width\":0.2,\"height\":20.000000000000001,\"yaw\":180}";
+        var upright = floor.replace("\"floor\"", "\"upright\"").replace("-0.0", "10");
+        for (var placement : new String[] {floor, upright}) {
+            var canonical = decode(withPlacement(placement)).canonicalBytes();
+            assertTrue(new String(canonical, StandardCharsets.UTF_8).contains("\"sceneVideoPlacement\""));
+            assertArrayEquals(canonical, StudioDraftDecoder.decode(canonical).canonicalBytes());
+        }
+        assertFalse(new String(decode(SOURCE).canonicalBytes(), StandardCharsets.UTF_8).contains("sceneVideoPlacement"));
+        for (var invalid : new String[] {
+                "null", "[]", floor.replace("-0.0", "0.001"), floor.replace("-10", "-10.01"),
+                floor.replace("0.2,", "0.19,"), floor.replace("180", "180.01"),
+                floor.replace("180", "\"180\""), floor.replace("-10", "1e400"),
+                upright.replace("\"y\":10", "\"y\":9.99"), upright.replace("\"y\":10", "\"y\":10.01"),
+                floor.replace("\"floor\"", "\"floating\""), floor.replace(",\"yaw\":180", ""),
+                floor.replace("\"yaw\":180", "\"yaw\":180,\"sourceRef\":\"vid_hidden\"")
+        }) assertThrows(IllegalArgumentException.class, () -> decode(withPlacement(invalid)));
+    }
+
+    private static String withPlacement(String placement) {
+        return SOURCE.replace("\"scene\":", "\"sceneVideoPlacement\":" + placement + ",\"scene\":");
+    }
+
     @Test void modelFaceBindingsAreOptionalCanonicalAndOnlyContainOpaqueRegistryIds() {
         var ref = "vid_0123456789abcdef0123456789abcdef";
         var item = "{\"sourceRef\":\"" + ref + "\",\"face\":\"+Z\",\"deviceId\":\"pump\"}";
