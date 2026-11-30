@@ -1,0 +1,194 @@
+package com.mightyoung.softwarefactory.platformadmin.digitaltwin;
+
+import com.mightyoung.softwarefactory.identity.CurrentHumanSessionAuthority;
+import com.mightyoung.softwarefactory.identity.HumanSessionAuthorityTransaction;
+import com.mightyoung.softwarefactory.identity.SessionSensitiveException;
+import org.springframework.jdbc.datasource.ConnectionHolder;
+import org.springframework.jdbc.datasource.DataSourceUtils;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+import static com.mightyoung.softwarefactory.identity.SessionSensitiveContracts.Enforcement.ENFORCING;
+import static com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPublicationPolicy.Forbidden;
+
+/** Dormant: no production manager policy binding, constructor registration, or transport entry point. */
+final class StudioAccessChanges {
+    static final String ACTIVE_MEMBER_SQL = """
+            select exists(select 1 from public.tenant_member where tenant_id=? and id=? and status='ACTIVE')
+            """;
+    static final String GRANT_PUBLISH_SQL = """
+            insert into public.studio_tenant_scene_admin(tenant_id,member_id) values(?,?)
+            on conflict (tenant_id,member_id) do nothing
+            """;
+    static final String REVOKE_PUBLISH_SQL = """
+            delete from public.studio_tenant_scene_admin where tenant_id=? and member_id=?
+            """;
+    static final String GRANT_READ_SQL = """
+            insert into public.studio_screen_player_reader(tenant_id,screen_key,member_id) values(?,?,?)
+            on conflict (tenant_id,screen_key,member_id) do nothing
+            """;
+    static final String REVOKE_READ_SQL = """
+            delete from public.studio_screen_player_reader where tenant_id=? and screen_key=? and member_id=?
+            """;
+    static final String ADVANCE_EPOCH_SQL = """
+            update public.tenant_member set auth_epoch=auth_epoch+1 where tenant_id=? and id=?
+            """;
+    static final String AUDIT_SQL = """
+            insert into public.audit_event(tenant_id,id,actor_id,action,resource_type,resource_id,result,
+                  diff_redacted,trace_id,policy_version,occurred_at)
+             values(?,?,?,?,'studio_access',?,'SUCCESS',
+                  jsonb_strip_nulls(jsonb_build_object('screenKey',cast(? as text))),?,'studio-access-v1',?)
+            """;
+
+    enum Action {
+        GRANT_PUBLISH(true, false, GRANT_PUBLISH_SQL, "studio.access.grant_publish"),
+        REVOKE_PUBLISH(false, false, REVOKE_PUBLISH_SQL, "studio.access.revoke_publish"),
+        GRANT_READ(true, true, GRANT_READ_SQL, "studio.access.grant_read"),
+        REVOKE_READ(false, true, REVOKE_READ_SQL, "studio.access.revoke_read");
+
+        private final boolean grant;
+        private final boolean screenScoped;
+        private final String sql;
+        private final String auditCode;
+
+        Action(boolean grant, boolean screenScoped, String sql, String auditCode) {
+            this.grant = grant;
+            this.screenScoped = screenScoped;
+            this.sql = sql;
+            this.auditCode = auditCode;
+        }
+    }
+
+    record Change(UUID memberId, String screenKey, Action action, UUID traceId) {
+        Change {
+            Objects.requireNonNull(memberId);
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(traceId);
+            if (action.screenScoped != (screenKey != null)) throw new IllegalArgumentException("Invalid Studio access target");
+        }
+    }
+
+    /** Must assert the separate access-management capability in this same callback and connection.
+     * This port has no default, no caller-provided flag and no use of the publish/read grants.
+     */
+    interface ManagerCheck {
+        void requireManager(HumanSessionAuthorityTransaction.WriteScope scope,
+                            HumanSessionAuthorityTransaction.GuardedBoundary boundary, DataSource source, Connection connection);
+    }
+
+    private final DataSource source;
+    private final HumanSessionAuthorityTransaction boundaries;
+    private final CurrentHumanSessionAuthority human;
+    private final ManagerCheck manager;
+
+    StudioAccessChanges(DataSource source, HumanSessionAuthorityTransaction boundaries,
+                        CurrentHumanSessionAuthority human, ManagerCheck manager) {
+        this.source = Objects.requireNonNull(source);
+        this.boundaries = Objects.requireNonNull(boundaries);
+        this.human = Objects.requireNonNull(human);
+        this.manager = Objects.requireNonNull(manager);
+    }
+
+    /** A change, the target member's epoch and its success audit always commit or roll back together. */
+    boolean apply(HumanSessionAuthorityTransaction.WriteScope scope,
+                  HumanSessionAuthorityTransaction.GuardedBoundary proof, Change change) {
+        if (!(TransactionSynchronizationManager.getResource(source) instanceof ConnectionHolder holder)
+                || !holder.isSynchronizedWithTransaction() || holder.isRollbackOnly()) throw SessionSensitiveException.unavailable();
+        try {
+            var context = scope.request().context();
+            var tenant = context.tenantId();
+            if (scope.guard() != HumanSessionAuthorityTransaction.Guard.GLOBAL_SECURITY
+                    || !scope.declaredTenants().equals(List.of(tenant))) throw SessionSensitiveException.unavailable();
+            var connection = holder.getConnection();
+            boundaries.requireGuarded(scope, proof, source, connection);
+            var checked = human.requireGuardedCheckedCurrent(scope, proof);
+            if (checked == null || checked.enforcement() != ENFORCING) throw SessionSensitiveException.unavailable();
+            var time = checked.observedAt(scope, proof);
+            if (time == null) throw SessionSensitiveException.unavailable();
+
+            Runnable sameBoundary = () -> {
+                if (TransactionSynchronizationManager.getResource(source) != holder || holder.getConnection() != connection
+                        || holder.isRollbackOnly() || !time.equals(checked.observedAt(scope, proof)))
+                    throw SessionSensitiveException.unavailable();
+                boundaries.requireGuarded(scope, proof, source, connection);
+            };
+            sameBoundary.run();
+            manager.requireManager(scope, proof, source, connection);
+            sameBoundary.run();
+
+            var action = change.action();
+            var member = change.memberId();
+            var key = change.screenKey();
+            if (action.screenScoped) new StudioPublicationPolicy.Target(tenant, key);
+            if (action.grant) {
+                boolean activeMember = exists(connection, ACTIVE_MEMBER_SQL, tenant, member);
+                sameBoundary.run();
+                if (!activeMember) throw new Forbidden();
+                if (action.screenScoped) {
+                    boolean activeScreen = exists(connection, StudioScopedAuthorization.ACTIVE_SCREEN_SQL, tenant, key);
+                    sameBoundary.run();
+                    if (!activeScreen) throw new Forbidden();
+                }
+            }
+
+            int rows = action.screenScoped ? update(connection, action.sql, tenant, key, member)
+                    : update(connection, action.sql, tenant, member);
+            sameBoundary.run();
+            if (rows == 0) return false; // Only an actual mutation advances the epoch and writes a success audit.
+            requireOne(rows);
+            requireOne(update(connection, ADVANCE_EPOCH_SQL, tenant, member));
+            sameBoundary.run();
+            requireOne(update(connection, AUDIT_SQL, tenant, UUID.randomUUID(), context.actorId(), action.auditCode,
+                    member, key, change.traceId().toString(), time.atOffset(ZoneOffset.UTC)));
+            sameBoundary.run();
+            return true;
+        } catch (Forbidden | SessionSensitiveException | IllegalArgumentException failure) {
+            holder.setRollbackOnly();
+            throw failure;
+        } catch (SQLException | RuntimeException failure) {
+            holder.setRollbackOnly();
+            throw SessionSensitiveException.unavailable();
+        } catch (Error failure) {
+            holder.setRollbackOnly();
+            throw failure;
+        }
+    }
+
+    private static void requireOne(int rows) {
+        if (rows != 1) throw SessionSensitiveException.unavailable();
+    }
+
+    private boolean exists(Connection connection, String sql, Object... inputs) throws SQLException {
+        try (var statement = prepare(connection, sql, inputs); var rows = statement.executeQuery()) {
+            if (!rows.next() || !(rows.getObject(1) instanceof Boolean exists) || rows.next())
+                throw SessionSensitiveException.unavailable();
+            return exists;
+        }
+    }
+
+    private int update(Connection connection, String sql, Object... inputs) throws SQLException {
+        try (var statement = prepare(connection, sql, inputs)) {
+            return statement.executeUpdate();
+        }
+    }
+
+    private PreparedStatement prepare(Connection connection, String sql, Object... inputs) throws SQLException {
+        var statement = connection.prepareStatement(sql);
+        try {
+            DataSourceUtils.applyTransactionTimeout(statement, source);
+            for (int i = 0; i < inputs.length; i++) statement.setObject(i + 1, inputs[i]);
+            return statement;
+        } catch (SQLException | RuntimeException | Error failure) {
+            try { statement.close(); } catch (SQLException closeFailure) { failure.addSuppressed(closeFailure); }
+            throw failure;
+        }
+    }
+}
