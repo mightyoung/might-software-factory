@@ -26,3 +26,12 @@ B 首版与 A 第二版各变更一个允许字段。发布者采用真正的人
 输出仅保留合成检查名、版本和检查结果，不上传载荷、连接信息或凭据。真实 Studio/Player
 动作与作用域、受管事务所有者及人类审计投影、隔离 SQL 角色与测试本身缺一不可；
 fake 只证明顺序，不证明真实锁、提交、RLS 或字节回读。
+
+## Published Player read transaction
+
+`StudioPlayerReads` owns a top-level, read-only PostgreSQL transaction. It derives the tenant from the
+captured request, binds it only on that transaction, and reuses the existing checked-session and screen
+grant path before reading immutable versions. A requested version never falls back to latest. No HTTP
+route, grant, media connection, or production configuration is introduced by this slice. The existing
+PG18 fixture exercises the entry point with a restricted role, two tenants sharing a screen key,
+explicit pins, missing versions and a caller without a Player grant.
