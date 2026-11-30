@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("Studio applies local video to a model face and leaves it out of saved scenes", async ({ page }) => {
+test("Studio plays video on a model face, floor and freestanding plane without persisting local media", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator("#status")).toContainText("三维视口已就绪");
   const generated = await page.evaluate(async () => {
@@ -25,12 +25,12 @@ test("Studio applies local video to a model face and leaves it out of saved scen
       for (const track of stream.getTracks()) track.stop();
     }
   });
-  await page.getByText("视频贴面预览", { exact: true }).click();
+  await page.getByText("场景视频预览", { exact: true }).click();
   const file = page.getByLabel("本地视频", { exact: true });
   await page.getByLabel("贴面设备").selectOption("press-02");
   await page.getByLabel("设备表面").selectOption("+Z");
   await file.setInputFiles({ name: "local-fixture.webm", mimeType: "video/webm", buffer: Buffer.from(generated) });
-  await page.getByRole("button", { name: "应用贴面" }).click();
+  await page.getByRole("button", { name: "应用视频" }).click();
   const status = page.locator("#surface-status");
   await expect(status).toHaveText("播放中：成型机 02 · +Z。");
   const video = page.locator("#surface-preview video");
@@ -54,8 +54,8 @@ test("Studio applies local video to a model face and leaves it out of saved scen
   };
   await expect.poll(showsVideo).toBe(true);
   await file.setInputFiles({ name: "bad.webm", mimeType: "video/webm", buffer: Buffer.from("not a video") });
-  await page.getByRole("button", { name: "应用贴面" }).click();
-  await expect(status).toContainText("原贴面仍在播放");
+  await page.getByRole("button", { name: "应用视频" }).click();
+  await expect(status).toContainText("原视频仍在播放");
   await expect(video).toHaveCount(1);
   await expect.poll(showsVideo).toBe(true);
 
@@ -69,10 +69,10 @@ test("Studio applies local video to a model face and leaves it out of saved scen
     };
   });
   await file.setInputFiles({ name: "pending.webm", mimeType: "video/webm", buffer: Buffer.from(generated) });
-  await page.getByRole("button", { name: "应用贴面" }).click();
+  await page.getByRole("button", { name: "应用视频" }).click();
   await expect(status).toHaveText("正在读取本地视频…");
   await file.setInputFiles({ name: "invalid.txt", mimeType: "text/plain", buffer: Buffer.from("invalid") });
-  await page.getByRole("button", { name: "应用贴面" }).click();
+  await page.getByRole("button", { name: "应用视频" }).click();
   await page.evaluate(() => window.finishStaleSurfacePlay());
   await expect(status).toContainText("不超过 64 MiB");
   await expect(video).toHaveCount(1);
@@ -89,6 +89,39 @@ test("Studio applies local video to a model face and leaves it out of saved scen
   await expect(video).toHaveCount(1);
   await page.locator("#snapshot-import").setInputFiles({ name: "same-screen.json", mimeType: "application/json", buffer: draft });
   await expect(status).toContainText("请重新选择本地视频");
+  await expect(video).toHaveCount(0);
+  await expect.poll(showsVideo).toBe(false);
+
+  // A world plane does not require selecting or even having any device.
+  const empty = { snapshotVersion: 1, scene: { schemaVersion: 1, screenId: "no-devices", devices: [] },
+    floorplan: { walls: [], zones: [] } };
+  await page.locator("#snapshot-import").setInputFiles({ name: "empty.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(empty)) });
+  await expect(page.locator("#snapshot-status")).toContainText("no-devices");
+  const mode = page.getByLabel("放置方式");
+  await expect(mode).toHaveValue("floor");
+  await expect(page.getByLabel("贴面设备")).toBeHidden();
+  await page.getByLabel("X 坐标").fill("-3");
+  await page.getByLabel("Z 坐标").fill("2");
+  await page.getByLabel("宽度", { exact: true }).fill("6");
+  await page.getByLabel("高度 / 地面进深").fill("4");
+  await page.getByLabel("水平旋转").fill("30");
+  await file.setInputFiles({ name: "floor.webm", mimeType: "video/webm", buffer: Buffer.from(generated) });
+  await page.getByRole("button", { name: "应用视频" }).click();
+  await expect(status).toHaveText("播放中：地面覆盖。");
+  await expect.poll(showsVideo).toBe(true);
+
+  await mode.selectOption("upright");
+  await page.getByLabel("中心高度").fill("1");
+  await page.getByRole("button", { name: "应用视频" }).click();
+  await expect(status).toContainText("底边不能低于地面");
+  await expect(video).toHaveCount(1);
+  await expect.poll(showsVideo).toBe(true);
+  await page.getByLabel("中心高度").fill("3");
+  await page.getByRole("button", { name: "应用视频" }).click();
+  await expect(status).toHaveText("播放中：场景竖放。");
+  await expect(video).toHaveCount(1);
+  await expect.poll(showsVideo).toBe(true);
+  await page.getByRole("button", { name: "停止视频" }).click();
   await expect(video).toHaveCount(0);
   await expect.poll(showsVideo).toBe(false);
 });

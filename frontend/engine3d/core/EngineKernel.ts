@@ -1,3 +1,4 @@
+import { createSceneVideoPlane, validSceneVideoPlane, type SceneVideoPlacement } from "./SceneVideoPlane.ts";
 import { createBoxVideoSurface, type BoxVideoFace } from "./BoxVideoSurface.ts";
 import { paintPreviewThumbnail } from "./thumbnail.ts";
 import { createVisualReferenceSlot, type ReferencePoint } from "./visualReference.ts";
@@ -61,21 +62,37 @@ export function mountEngine(
   let disposed = false;
   let lost = false;
   const doc = canvas.ownerDocument;
-  let videoSurface: { id: string; sync(): void; dispose(): void } | undefined;
+  let videoSurface: { id?: string; sync(): void; dispose(): void } | undefined;
   function clearVideoSurface() {
     videoSurface?.dispose();
     videoSurface = undefined;
   }
   function setVideoSurface(id: string, face: BoxVideoFace, video: HTMLVideoElement) {
     // Player instances have no per-device material. Do not silently bind a detached anchor.
-    if (disposed || options.sceneMode === "player-readonly" || typeof video.requestVideoFrameCallback !== "function" ||
-        !sceneDocument.devices.some((device) => device.id === id && "primitive" in device && device.primitive === "box") ||
+    if (!sceneDocument.devices.some((device) => device.id === id && "primitive" in device && device.primitive === "box") ||
         !objects.devices.has(id)) return false;
+    return bindVideo(video, texture => {
+      const surface = createBoxVideoSurface(texture, face);
+      return { ...surface, paint: () => surface.paint(objects.devices.get(id), video.videoWidth, video.videoHeight) };
+    }, id);
+  }
+  function setSceneVideoPlane(placement: SceneVideoPlacement, video: HTMLVideoElement) {
+    if (!validSceneVideoPlane(placement)) return false;
+    return bindVideo(video, texture => {
+      const plane = createSceneVideoPlane(texture, placement);
+      scene.add(plane.mesh);
+      return { ...plane, paint: () => plane.paint(video.videoWidth, video.videoHeight) };
+    });
+  }
+  function bindVideo(video: HTMLVideoElement, createSurface: (texture: VideoTexture) => {
+    paint(): void; clear(): void; dispose(): void;
+  }, id?: string) {
+    if (disposed || options.sceneMode === "player-readonly" || typeof video.requestVideoFrameCallback !== "function") return false;
     clearVideoSurface();
     // The caller owns media playback, authorization and tracks.
     const texture = new VideoTexture(video);
     texture.colorSpace = SRGBColorSpace;
-    const surface = createBoxVideoSurface(texture, face);
+    const surface = createSurface(texture);
     let handle: number | undefined;
     let ready = video.readyState >= 2 && !video.ended;
     if (ready) texture.needsUpdate = true; // A paused decoded source might not emit another frame.
@@ -88,7 +105,7 @@ export function mountEngine(
       id,
       sync() {
         if (ready && video.readyState >= 2 && !video.ended && !preview.current)
-          surface.paint(objects.devices.get(id), video.videoWidth, video.videoHeight);
+          surface.paint();
         else surface.clear();
       },
       dispose() {
@@ -161,6 +178,7 @@ export function mountEngine(
   return {
     focus,
     setVideoSurface,
+    setSceneVideoPlane,
     clearVideoSurface() { clearVideoSurface(); render(); },
     replaceFloorplan(snapshot: FloorplanGeometrySnapshot) {
       if (disposed) return false;
@@ -254,7 +272,7 @@ export function mountEngine(
       const previous = objects;
       objects = buildSceneObjects(next, options.sceneMode);
       if (videoSurface && (next.screenId !== sceneDocument.screenId ||
-          !next.devices.some((device) => device.id === videoSurface?.id && "primitive" in device && device.primitive === "box"))) clearVideoSurface();
+          videoSurface.id !== undefined && !next.devices.some((device) => device.id === videoSurface?.id && "primitive" in device && device.primitive === "box"))) clearVideoSurface();
       sceneDocument = next;
       scene.remove(previous.group);
       previous.dispose();
