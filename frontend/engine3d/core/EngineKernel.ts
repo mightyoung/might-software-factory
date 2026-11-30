@@ -70,7 +70,7 @@ export function mountEngine(
   }
   function setVideoSurface(id: string, face: BoxVideoFace, video: HTMLVideoElement) {
     // Player instances have no per-device material. Do not silently bind a detached anchor.
-    if (!sceneDocument.devices.some((device) => device.id === id && "primitive" in device && device.primitive === "box") ||
+    if (options.sceneMode === "player-readonly" || !sceneDocument.devices.some((device) => device.id === id && "primitive" in device && device.primitive === "box") ||
         !objects.devices.has(id)) return false;
     return bindVideo(video, texture => {
       const surface = createBoxVideoSurface(texture, face);
@@ -88,7 +88,7 @@ export function mountEngine(
   function bindVideo(video: HTMLVideoElement, createSurface: (texture: VideoTexture) => {
     paint(): void; clear(): void; dispose(): void;
   }, id?: string) {
-    if (disposed || options.sceneMode === "player-readonly" || typeof video.requestVideoFrameCallback !== "function") return false;
+    if (disposed || typeof video.requestVideoFrameCallback !== "function") return false;
     clearVideoSurface();
     // The caller owns media playback, authorization and tracks.
     const texture = new VideoTexture(video);

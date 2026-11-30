@@ -33,6 +33,12 @@
         <h2 id="play-canvas-title">三维视口</h2>
         <p id="play-graphics" role="status"></p>
         <canvas id="play-canvas" aria-label="只读放映视口"></canvas>
+        <div id="play-world-video" hidden>
+          <label for="play-world-video-file">选择本地视频</label>
+          <input id="play-world-video-file" type="file" accept=".mp4,.webm,video/mp4,video/webm" disabled>
+          <button id="play-world-video-stop" type="button" disabled>停止本地视频</button>
+          <p id="play-world-video-status" role="status"></p>
+        </div>
       </section>
     </div>
   </main>
