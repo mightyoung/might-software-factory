@@ -16,6 +16,14 @@ export const hudKeys = ["devices", "alarms", "walls", "zones"] as const;
 export type HudKey = typeof hudKeys[number];
 export const hudLabels: Record<HudKey, string> = { devices: "设备", alarms: "告警", walls: "墙体", zones: "区域" };
 
+const videoSurface = z.strictObject({
+  deviceId: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+  face: z.enum(["+X", "-X", "+Y", "-Y", "+Z", "-Z"]),
+  // Registry reference only: not a URL, credential or authorization grant.
+  sourceRef: z.string().regex(/^vid_[0-9a-f]{32}$/),
+});
+export type VideoSurface = z.infer<typeof videoSurface>;
+
 const schema = z.strictObject({
   snapshotVersion: z.literal(1),
   scene: SceneDocumentSchema,
@@ -25,6 +33,7 @@ const schema = z.strictObject({
     walls: z.array(z.strictObject({ id, start: point, end: point })).max(100),
     zones: z.array(z.strictObject({ id, points: z.array(point).min(3).max(60) })).max(20),
   }),
+  videoSurfaces: z.array(videoSurface).max(4).optional(),
 });
 type Snapshot = z.infer<typeof schema>;
 
@@ -44,6 +53,14 @@ function validateSnapshot(input: unknown) {
     for (const point of value.cameraTour) {
       if (!deviceIds.has(point.deviceId) || seen.has(point.deviceId)) throw new Error("巡检机位包含不存在或重复的设备。");
       seen.add(point.deviceId);
+    }
+  }
+  if (value.videoSurfaces) {
+    const boxes = new Set(value.scene.devices.filter(item => "primitive" in item && item.primitive === "box").map(item => item.id));
+    const used = new Set<string>();
+    for (const surface of value.videoSurfaces) {
+      if (!boxes.has(surface.deviceId) || used.has(surface.deviceId)) throw new Error("视频贴面设备不存在、不支持或重复。");
+      used.add(surface.deviceId);
     }
   }
   const ids = new Set<number>(), segments = new Set<string>();
@@ -72,7 +89,7 @@ export function parseStudioSnapshot(raw: string) {
 }
 
 export function serializeStudioSnapshot(scene: SceneDocument, floorplan: ReturnType<FloorplanDraft["snapshot"]>,
-  cameraTour: readonly TourPoint[] = [], hudWidgets?: readonly HudKey[]): string {
+  cameraTour: readonly TourPoint[] = [], hudWidgets?: readonly HudKey[], videoSurfaces?: readonly VideoSurface[]): string {
   return validateSnapshot({ snapshotVersion: 1, scene, floorplan, ...(cameraTour.length ? { cameraTour } : {}),
-    ...(hudWidgets ? { hudWidgets } : {}) }).canonical;
+    ...(hudWidgets ? { hudWidgets } : {}), ...(videoSurfaces ? { videoSurfaces } : {}) }).canonical;
 }

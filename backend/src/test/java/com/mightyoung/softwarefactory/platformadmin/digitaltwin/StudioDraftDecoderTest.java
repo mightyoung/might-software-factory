@@ -16,6 +16,31 @@ class StudioDraftDecoderTest {
                           "zones":[{"id":2,"points":[[0,0],[10,0],[0,10]]}]}}
             """;
 
+
+    @Test void modelFaceBindingsAreOptionalCanonicalAndOnlyContainOpaqueRegistryIds() {
+        var ref = "vid_0123456789abcdef0123456789abcdef";
+        var item = "{\"sourceRef\":\"" + ref + "\",\"face\":\"+Z\",\"deviceId\":\"pump\"}";
+        var raw = withVideoSurfaces("[" + item + "]");
+        var decoded = decode(raw);
+        var json = new String(decoded.canonicalBytes(), StandardCharsets.UTF_8);
+        assertTrue(json.contains("\"videoSurfaces\":[{\"deviceId\":\"pump\",\"face\":\"+Z\",\"sourceRef\":\"" + ref + "\"}]"));
+        assertArrayEquals(decoded.canonicalBytes(), decode(json).canonicalBytes());
+        assertNotEquals(decode(SOURCE).facts().canonicalSha256(), decoded.facts().canonicalSha256());
+        for (String invalid : new String[] {
+                withVideoSurfaces("null"), withVideoSurfaces("[" + item + "," + item + "]"),
+                withVideoSurfaces("[" + (item + ",").repeat(4) + item + "]"),
+                raw.replace(ref, "rtsp://camera.invalid/feed"),
+                raw.replace("\"deviceId\":\"pump\"", "\"deviceId\":\"missing\""),
+                raw.replace("\"primitive\":\"box\"", "\"primitive\":\"cylinder\""),
+                raw.replace("\"face\":\"+Z\"", "\"face\":\"front\""),
+                raw.replace("\"face\":\"+Z\"", "\"face\":\"+Z\",\"url\":\"https://invalid.example\"")
+        }) assertThrows(IllegalArgumentException.class, () -> decode(invalid));
+    }
+
+    private static String withVideoSurfaces(String content) {
+        return SOURCE.replace("\"scene\":", "\"videoSurfaces\":" + content + ",\"scene\":");
+    }
+
     @Test void derivesFactsAndDigestFromCanonicalBytesWithNoMutableEscape() throws Exception {
         var draft = decode(SOURCE);
         var canonical = draft.canonicalBytes();

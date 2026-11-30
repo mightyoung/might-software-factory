@@ -28,6 +28,8 @@ import static com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPub
 public final class StudioDraftDecoder {
     private static final int MAX_BYTES = 256 * 1024;
     private static final Pattern ID = Pattern.compile("[a-z][a-z0-9_-]{0,63}");
+    private static final Pattern MEDIA_REF = Pattern.compile("vid_[0-9a-f]{32}");
+    private static final Set<String> BOX_FACES = Set.of("+X", "-X", "+Y", "-Y", "+Z", "-Z");
     // ECMAScript String.trim matches the browser's label handling, including NBSP and BOM.
     private static final Pattern LABEL_TRIM = Pattern.compile("^[\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+|[\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$");
     private static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
@@ -60,7 +62,7 @@ public final class StudioDraftDecoder {
     }
 
     private static Decoded validate(JsonNode input) {
-        fields(input, Set.of("cameraTour", "hudWidgets"), "snapshotVersion", "scene", "floorplan");
+        fields(input, Set.of("cameraTour", "hudWidgets", "videoSurfaces"), "snapshotVersion", "scene", "floorplan");
         integer(input.get("snapshotVersion"), 1, 1);
         JsonNode scene = input.get("scene"), floor = input.get("floorplan");
         fields(scene, "schemaVersion", "screenId", "devices");
@@ -70,6 +72,7 @@ public final class StudioDraftDecoder {
         ObjectNode canonical = JSON.createObjectNode().put("snapshotVersion", 1);
         var canonicalDevices = canonical.putObject("scene").put("schemaVersion", 1).put("screenId", screen).putArray("devices");
         var deviceIds = new HashSet<String>();
+        var boxIds = new HashSet<String>();
         int parametric = 0;
         for (var device : devices) {
             boolean equipment = device.has("equipment");
@@ -84,7 +87,9 @@ public final class StudioDraftDecoder {
             target.put("state", choice(device.get("state"), Set.of("normal", "warning", "alarm")));
             if (equipment) equipment(device.get("equipment"), target.putObject("equipment"));
             else {
-                target.put("primitive", choice(device.get("primitive"), Set.of("box", "cylinder")));
+                String primitive = choice(device.get("primitive"), Set.of("box", "cylinder"));
+                target.put("primitive", primitive);
+                if ("box".equals(primitive)) boxIds.add(id);
                 vector(device.get("size"), target.putArray("size"), "0.05", "100");
             }
         }
@@ -127,6 +132,19 @@ public final class StudioDraftDecoder {
                 String key = choice(item, Set.of("devices", "alarms", "walls", "zones"));
                 if (!shown.add(key)) throw invalid();
                 hud.add(key);
+            }
+        }
+
+        if (input.has("videoSurfaces")) {
+            var surfaces = canonical.putArray("videoSurfaces");
+            var used = new HashSet<String>();
+            for (var surface : array(input.get("videoSurfaces"), 0, 4)) {
+                fields(surface, "deviceId", "face", "sourceRef");
+                String deviceId = identifier(surface.get("deviceId"));
+                String face = choice(surface.get("face"), BOX_FACES);
+                String reference = text(surface.get("sourceRef"));
+                if (!boxIds.contains(deviceId) || !used.add(deviceId) || !MEDIA_REF.matcher(reference).matches()) throw invalid();
+                surfaces.addObject().put("deviceId", deviceId).put("face", face).put("sourceRef", reference);
             }
         }
 
