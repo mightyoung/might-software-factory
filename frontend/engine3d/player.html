@@ -13,6 +13,17 @@
     <p>选择 Studio 生成的放映文件。放映不写入场景，不需要联网。文件摘要用于校验内容，不是授权凭据。</p>
     <label for="play-file">载入放映文件</label>
     <input id="play-file" type="file" accept=".json,application/json">
+    <details>
+      <summary>联机读取已发布场景</summary>
+      <form id="play-online">
+        <p>仅在已登录且有屏幕权限的站点使用。留空版本读取最新发布版。</p>
+        <label for="play-online-screen">屏幕标识</label>
+        <input id="play-online-screen" required autocomplete="off">
+        <label for="play-online-version">发布版本</label>
+        <input id="play-online-version" inputmode="numeric" autocomplete="off">
+        <button type="submit">读取发布版</button>
+      </form>
+    </details>
     <p id="play-status" role="status">等待放映文件。</p>
     <p id="play-error" role="alert" hidden></p>
     <section aria-labelledby="play-hud-title" id="play-hud" hidden>
