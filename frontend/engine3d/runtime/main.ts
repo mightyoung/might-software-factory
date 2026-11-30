@@ -6,7 +6,7 @@ import { mountTourEditor } from "./tourEditor.ts";
 import { createPlayerSnapshot } from "../schema/playerSnapshot.ts";
 import { mountSurfacePreview } from "./surfacePreview.ts";
 import { mountSyntheticVideo } from "./video.ts";
-import { MAX_STUDIO_BYTES, parseStudioSnapshot, serializeStudioSnapshot, hudKeys, type HudKey } from "../schema/studioSnapshot.ts";
+import { MAX_STUDIO_BYTES, parseStudioSnapshot, serializeStudioSnapshot, hudKeys, type HudKey, type VideoSurface } from "../schema/studioSnapshot.ts";
 import { mountPrefabPlacement, mountPrefabRelocation, mountPrefabRemoval } from "./prefabPlacement.ts";
 import { placePrefab, relocatePrefab, removePrefab, type PrefabPlacement } from "../core/prefabPlacement.ts";
 import { mountFloorplanEditor } from "./floorplanEditor.ts";
@@ -18,6 +18,7 @@ import { MAX_GLB_BYTES, openStaticGlb, type StaticGlb, type StaticGlbNode } from
 import { mountEngine, type RenderStatus } from "../core/EngineKernel.ts";
 import { SceneDocumentSchema, type ParametricEquipment, type SceneDocument } from "../schema/scene.ts";
 
+let videoSurfaces: readonly VideoSurface[] | undefined;
 let sample = SceneDocumentSchema.parse({
   schemaVersion: 1, screenId: "sample-workshop",
   devices: [
@@ -487,14 +488,14 @@ function downloadSnapshot(raw: string, filename: string) {
 }
 document.querySelector("#player-export")!.addEventListener("click", async () => {
   try {
-    downloadSnapshot(await createPlayerSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud())), "might-player-v1.json");
+    downloadSnapshot(await createPlayerSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud(), videoSurfaces)), "might-player-v1.json");
     snapshotError();
     draftStatus.textContent = "离线放映文件已交给浏览器下载。";
   } catch (cause) { snapshotError(cause instanceof Error ? cause.message : "放映文件生成失败。"); }
 });
 document.querySelector("#snapshot-export")!.addEventListener("click", () => {
   try {
-    downloadSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud()), "might-scene-draft.json");
+    downloadSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud(), videoSurfaces), "might-scene-draft.json");
     snapshotError();
     draftStatus.textContent = "场景草稿已交给浏览器下载。";
   } catch (cause) {
@@ -516,6 +517,7 @@ importDraft.addEventListener("change", async () => {
     // Validate all shapes before mutating either visible editor.
     if (!commitScene(next.scene)) throw new Error("无法更新当前三维场景。");
     surfacePreview.setScene(sample, true);
+    videoSurfaces = next.videoSurfaces;
     resizeHistory.clear();
     syncResizeHistory();
     visualReference.resetScene();
@@ -538,7 +540,7 @@ importDraft.addEventListener("change", async () => {
 mountSyntheticVideo();
 
 mountPublication(() => ({ screenId: sample.screenId,
-  raw: () => serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud()) }), downloadSnapshot);
+  raw: () => serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud(), videoSurfaces) }), downloadSnapshot);
 
 
 const visualReference = mountAssetVerification((asset, bytes, point) => {
