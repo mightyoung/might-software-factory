@@ -19,3 +19,5 @@ canvas[hidden] { display: none; }
   .play-layout { grid-template-columns: minmax(15rem, 1fr) minmax(0,5fr); }
   canvas { height: min(64vh, 70rem); }
 }
+
+.play-world-media { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }

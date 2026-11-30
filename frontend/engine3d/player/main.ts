@@ -1,3 +1,4 @@
+import { mountWorldVideo } from "./worldVideo.ts";
 import { CameraTour } from "../core/CameraTour.ts";
 import { mountEngine } from "../core/EngineKernel.ts";
 import { hudKeys, hudLabels, type TourPoint } from "../schema/studioSnapshot.ts";
@@ -15,6 +16,7 @@ const selection = document.querySelector<HTMLParagraphElement>("#play-selection"
 const labels = { normal: "正常", warning: "预警", alarm: "告警" };
 let engine: ReturnType<typeof mountEngine>;
 let revision = 0;
+const worldVideo = mountWorldVideo(document.querySelector<HTMLElement>("#play-world-video")!);
 const tour = new CameraTour();
 const play = document.querySelector<HTMLButtonElement>("#tour-play")!;
 const pause = document.querySelector<HTMLButtonElement>("#tour-pause")!;
@@ -58,7 +60,10 @@ play.addEventListener("click", () => {
 });
 pause.addEventListener("click", () => { stopTour("设备巡检已暂停。"); play.focus(); });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && tour.playing) stopTour("设备巡检因页面不可见而暂停。");
+  if (document.hidden) {
+    if (tour.playing) stopTour("设备巡检因页面不可见而暂停。");
+    worldVideo.stop();
+  }
 });
 
 fileInput.addEventListener("change", async () => {
@@ -69,7 +74,7 @@ fileInput.addEventListener("change", async () => {
   try {
     if (!file.name.toLowerCase().endsWith(".json") || file.size > MAX_PLAYER_BYTES)
       throw new Error("请选择大小符合要求的 JSON 放映文件。");
-    const { scene, floorplan, cameraTour, hudWidgets } = await parsePlayerSnapshot(await file.text());
+    const { scene, floorplan, cameraTour, hudWidgets, sceneVideoPlacement } = await parsePlayerSnapshot(await file.text());
     if (mine !== revision) return;
     if (engine) engine.replaceScene(scene);
     else engine = mountEngine(canvas, scene, (state) => {
@@ -79,6 +84,7 @@ fileInput.addEventListener("change", async () => {
     }, undefined, { sceneMode: "player-readonly" });
     engine?.hideModel();
     engine?.replaceFloorplan(floorplan);
+    worldVideo.replacePlacement(engine, sceneVideoPlacement);
     labelsById = new Map(scene.devices.map(({ id, label }) => [id, label]));
     authored = new Map((cameraTour ?? []).map((point) => [point.deviceId, point]));
     tour.replace(cameraTour?.length ? cameraTour.map(({ deviceId }) => deviceId) : scene.devices.map(({ id }) => id));
@@ -119,4 +125,4 @@ fileInput.addEventListener("change", async () => {
     error.hidden = false;
   }
 });
-window.addEventListener("pagehide", (event) => { stopTour(); if (!event.persisted) { revision++; engine?.dispose(); } });
+window.addEventListener("pagehide", (event) => { stopTour(); worldVideo.stop(); if (!event.persisted) { revision++; engine?.dispose(); } });

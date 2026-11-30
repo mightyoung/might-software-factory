@@ -1,15 +1,15 @@
+import { isLocalVideoFile, openLocalVideoFile } from "../core/localVideo.ts";
 import { validSceneVideoPlane, type SceneVideoPlacement } from "../schema/sceneVideoPlacement.ts";
 import type { BoxVideoFace } from "../core/BoxVideoSurface.ts";
 import type { SceneDocument } from "../schema/scene.ts";
 
 const faces = ["+Z", "-Z", "+X", "-X", "+Y", "-Y"] as const satisfies readonly BoxVideoFace[];
-const maxBytes = 64 * 1024 * 1024;
 type SurfacePort = {
   setVideoSurface(device: string, face: BoxVideoFace, video: HTMLVideoElement): boolean;
   setSceneVideoPlane(placement: SceneVideoPlacement, video: HTMLVideoElement): boolean;
   clearVideoSurface(): void;
 };
-type Preview = { video: HTMLVideoElement; url: string; id?: string };
+type Preview = ReturnType<typeof openLocalVideoFile> & { id?: string };
 
 export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort | null, initial: SceneDocument) {
   const device = form.querySelector<HTMLSelectElement>("#surface-device")!;
@@ -28,25 +28,17 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
   let active: Preview | undefined;
   let pending: Preview | undefined;
 
-  function release(preview: Preview) {
-    preview.video.onerror = null;
-    preview.video.pause();
-    preview.video.removeAttribute("src");
-    preview.video.load();
-    preview.video.remove();
-    URL.revokeObjectURL(preview.url);
-  }
   function discardPending() {
     if (!pending) return;
     const stale = pending;
     pending = undefined;
-    release(stale);
+    stale.dispose();
   }
   function clear(message: string) {
     discardPending();
     if (active) {
       engine?.clearVideoSurface();
-      release(active);
+      active.dispose();
       active = undefined;
     }
     stop.disabled = true;
@@ -142,18 +134,13 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
       return;
     }
     if (placementMode === "device" && (!target || !targetFace)) return;
-    if (!/\.(mp4|webm)$/i.test(source.name) || !source.size || source.size > maxBytes) {
+    if (!isLocalVideoFile(source)) {
       status.textContent = "请选择不超过 64 MiB 的 MP4 或 WebM 视频。";
       return;
     }
-    const video = document.createElement("video");
-    const candidate = { video, url: URL.createObjectURL(source), id: placement ? undefined : target?.id };
+    const candidate = { ...openLocalVideoFile(source, form, "surface-media"), id: placement ? undefined : target?.id };
+    const { video } = candidate;
     pending = candidate;
-    video.loop = video.muted = video.playsInline = true;
-    video.setAttribute("aria-hidden", "true");
-    video.className = "surface-media";
-    video.src = candidate.url;
-    form.append(video);
     stop.disabled = false;
     status.textContent = "正在读取本地视频…";
     try {
@@ -162,7 +149,7 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
       const installed = placement ? engine.setSceneVideoPlane(placement, video)
         : target && targetFace && engine.setVideoSurface(target.id, targetFace, video);
       if (!installed) throw new Error();
-      if (active) release(active);
+      if (active) active.dispose();
       active = candidate;
       pending = undefined;
       video.onerror = () => { if (active === candidate) clear("视频已中断，已移除视频画面。"); };
