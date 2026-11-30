@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createPlayerSnapshot, parsePlayerSnapshot } from "./playerSnapshot.ts";
 import { FloorplanDraft } from "../core/floorplan.ts";
 import { MAX_STUDIO_BYTES, parseStudioSnapshot, serializeStudioSnapshot } from "./studioSnapshot.ts";
 
@@ -93,4 +94,26 @@ test("accepts a bounded allowlisted HUD selection and never accepts arbitrary HT
   assert.deepEqual(parseStudioSnapshot(JSON.stringify(hud)).hudWidgets, hud.hudWidgets);
   assert.throws(() => parseStudioSnapshot(JSON.stringify({ ...hud, hudWidgets: ["devices", "devices"] })));
   assert.throws(() => parseStudioSnapshot(JSON.stringify({ ...hud, hudWidgets: [{ url: "https://example.com" }] })));
+});
+
+const faceScene = { ...snapshot.scene, devices: [
+  { id: "face-box", label: "箱体", primitive: "box", position: [0, 0, 0], size: [2, 2, 2], state: "normal" },
+  { id: "round", label: "圆柱", primitive: "cylinder", position: [2, 0, 0], size: [2, 2, 2], state: "normal" },
+] };
+const binding = { deviceId: "face-box", face: "+Z", sourceRef: "vid_0123456789abcdef0123456789abcdef" };
+test("Studio and Player round trip optional model-face references without changing legacy drafts", async () => {
+  const parsed = parseStudioSnapshot(JSON.stringify({ ...snapshot, scene: faceScene, videoSurfaces: [binding] }));
+  const plan = new FloorplanDraft();
+  plan.restore(parsed.floorplan);
+  const exported = serializeStudioSnapshot(parsed.scene, plan.snapshot(), [], undefined, parsed.videoSurfaces);
+  assert.deepEqual((await parsePlayerSnapshot(await createPlayerSnapshot(exported))).videoSurfaces, [binding]);
+  assert.equal(Object.hasOwn(parseStudioSnapshot(serializeStudioSnapshot(parsed.scene, plan.snapshot())), "videoSurfaces"), false);
+});
+
+test("rejects non-box targets, duplicates, excess bindings, invalid faces, URLs and extra fields", () => {
+  for (const reference of [
+    null, [{ ...binding, deviceId: "round" }], [{ ...binding, deviceId: "missing" }],
+    [binding, { ...binding, face: "-X" }], Array(5).fill(binding), [{ ...binding, face: "front" }],
+    [{ ...binding, sourceRef: "rtsp://camera.invalid/feed" }], [{ ...binding, password: "invalid-fixture" }],
+  ]) assert.throws(() => parseStudioSnapshot(JSON.stringify({ ...snapshot, scene: faceScene, videoSurfaces: reference })));
 });
