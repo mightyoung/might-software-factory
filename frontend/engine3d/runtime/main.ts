@@ -4,6 +4,7 @@ import { mountAssetVerification } from "./assetVerification.ts";
 import { mountPublication } from "./publication.ts";
 import { mountTourEditor } from "./tourEditor.ts";
 import { createPlayerSnapshot } from "../schema/playerSnapshot.ts";
+import { mountSurfacePreview } from "./surfacePreview.ts";
 import { mountSyntheticVideo } from "./video.ts";
 import { MAX_STUDIO_BYTES, parseStudioSnapshot, serializeStudioSnapshot, hudKeys, type HudKey } from "../schema/studioSnapshot.ts";
 import { mountPrefabPlacement, mountPrefabRelocation, mountPrefabRemoval } from "./prefabPlacement.ts";
@@ -58,6 +59,8 @@ const engine = mountEngine(canvas, sample, (state) => {
   canvas.hidden = state === "unavailable";
   if (state !== "ready") updateGizmo();
 }, () => updateGizmo(), { allowVisualReference: true });
+
+const surfacePreview = mountSurfacePreview(document.querySelector<HTMLFormElement>("#surface-preview")!, engine, sample);
 
 const buttons = new Map<string, HTMLButtonElement>();
 const placedPrefabs = new Map<string, PrefabPlacement>();
@@ -243,6 +246,7 @@ function commitScene(next: typeof sample) {
   cancelGizmo();
   if (engine && !engine.replaceScene(next)) return false;
   sample = next;
+  surfacePreview.setScene(sample);
   return true;
 }
 function recordResize(next: typeof sample, id: string) {
@@ -331,6 +335,7 @@ const showPrefabRelocation = mountPrefabRelocation((metres) => {
   cancelGizmo();
   if (engine && !engine.replaceScene(moved.scene)) throw new Error("无法更新当前三维场景。");
   sample = moved.scene;
+  surfacePreview.setScene(sample);
   placedPrefabs.set(pin.deviceId, moved.placement);
   showPrefabRemoval(moved.placement);
   return moved.placement;
@@ -343,6 +348,7 @@ const showPrefabRemoval = mountPrefabRemoval((pin) => {
   cancelGizmo();
   if (engine && !engine.replaceScene(next)) throw new Error("无法更新当前三维场景。");
   sample = next;
+  surfacePreview.setScene(sample);
   placedPrefabs.delete(pin.deviceId);
   buttons.get(pin.deviceId)?.closest("li")?.remove();
   buttons.delete(pin.deviceId);
@@ -391,6 +397,7 @@ mountPrefabPlacement((template, metres) => {
   if (engine && !engine.replaceScene(result.scene)) throw new Error("无法更新当前三维场景。");
   nextPrefabId++;
   sample = result.scene;
+  surfacePreview.setScene(sample);
   tourEditor.setScene(sample);
   placedPrefabs.set(result.device.id, result.placement);
   registerDeviceButton(result.device, result.placement);
@@ -445,7 +452,7 @@ window.addEventListener("pagehide", (event) => {
   readVersion++;
   if (inspection?.source === null) closeModel();
   else meshopt.cancel();
-  if (!event.persisted) engine?.dispose();
+  if (!event.persisted) { surfacePreview.dispose(); engine?.dispose(); }
 });
 
 const planEditor = mountFloorplanEditor((snapshot) => {
@@ -508,6 +515,7 @@ importDraft.addEventListener("change", async () => {
     const next = parseStudioSnapshot(raw);
     // Validate all shapes before mutating either visible editor.
     if (!commitScene(next.scene)) throw new Error("无法更新当前三维场景。");
+    surfacePreview.setScene(sample, true);
     resizeHistory.clear();
     syncResizeHistory();
     visualReference.resetScene();
