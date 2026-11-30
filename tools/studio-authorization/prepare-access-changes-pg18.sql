@@ -48,6 +48,21 @@ insert into public.studio_tenant_scene_admin values
 insert into public.studio_screen_player_reader values
  ('10000000-0000-4000-8000-000000000001','published-floor','10000000-0000-4000-8000-000000000005'),
  ('20000000-0000-4000-8000-000000000001','published-floor','20000000-0000-4000-8000-000000000002');
+-- Isolated screens for concurrent publication and retirement acceptance. The second publisher is a separate member.
+insert into public.tenant_member values
+ ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000007','ACTIVE',0);
+insert into public.studio_tenant_scene_admin values
+ ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000007');
+insert into public.studio_screen values
+ ('10000000-0000-4000-8000-000000000001','race-commit',null),
+ ('10000000-0000-4000-8000-000000000001','race-rollback',null),
+ ('10000000-0000-4000-8000-000000000001','retire-with-publication',null),
+ ('20000000-0000-4000-8000-000000000001','retire-with-publication',null);
+insert into public.studio_screen_player_reader values
+ ('10000000-0000-4000-8000-000000000001','race-commit','10000000-0000-4000-8000-000000000005'),
+ ('10000000-0000-4000-8000-000000000001','race-rollback','10000000-0000-4000-8000-000000000005'),
+ ('10000000-0000-4000-8000-000000000001','retire-with-publication','10000000-0000-4000-8000-000000000005'),
+ ('20000000-0000-4000-8000-000000000001','retire-with-publication','20000000-0000-4000-8000-000000000002');
 create table public.studio_write_fixture(id text primary key check(id='msf-studio-write-pg18-fixture-v1'));
 insert into public.studio_write_fixture values('msf-studio-write-pg18-fixture-v1');
 create role msf_studio_auth_fixture_writer nologin nosuperuser nobypassrls;
