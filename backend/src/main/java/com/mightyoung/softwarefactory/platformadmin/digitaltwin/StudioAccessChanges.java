@@ -180,13 +180,16 @@ final class StudioAccessChanges {
             }
             requireOne(rows);
             // Stable audit identity only. The authoritative identity remains the tenant + screen key.
-            UUID auditResource = UUID.nameUUIDFromBytes(("studio-screen:" + tenant + ":" + screenKey)
-                    .getBytes(StandardCharsets.UTF_8));
+            UUID auditResource = screenAuditId(tenant, screenKey);
             requireOne(update(connection, SCREEN_AUDIT_SQL, tenant, UUID.randomUUID(), context.actorId(), action.auditCode,
                     auditResource, screenKey, traceId.toString(), timestamp));
             sameBoundary.run();
             return true;
         });
+    }
+
+    static UUID screenAuditId(UUID tenant, String screenKey) {
+        return UUID.nameUUIDFromBytes(("studio-screen:" + tenant + ":" + screenKey).getBytes(StandardCharsets.UTF_8));
     }
 
     @FunctionalInterface

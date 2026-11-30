@@ -72,6 +72,7 @@ jobs:
           docker exec "$FIXTURE_CONTAINER" mkdir -p "$fixture/$migration" "$fixture/$probe"
           docker cp "$migration/V38__studio_scoped_authorization.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
           docker cp "$migration/V39__studio_access_managers.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
+          docker cp "$migration/V40__studio_published_versions.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
           docker cp "$probe/verify-pg18.sql" "$FIXTURE_CONTAINER:$fixture/$probe/"
           docker exec --env PGPASSWORD "$FIXTURE_CONTAINER" psql -X -h 127.0.0.1 -U postgres -d msf_studio_auth_test -f "$fixture/$probe/verify-pg18.sql"
           docker cp "$probe/prepare-access-changes-pg18.sql" "$FIXTURE_CONTAINER:$fixture/$probe/"
@@ -79,4 +80,4 @@ jobs:
       - name: Verify Studio manager, screen lifecycle, grant and audit transactions
         env:
           MSF_STUDIO_WRITE_FIXTURE: '1'
-        run: ./mvnw -B -ntp -pl backend -am test -Dtest=StudioAccessChangesPostgresTest -Dsurefire.failIfNoSpecifiedTests=false
+        run: ./mvnw -B -ntp -pl backend -am test -Dtest=StudioAccessChangesPostgresTest,StudioPublishedVersionsPostgresTest -Dsurefire.failIfNoSpecifiedTests=false
