@@ -3,7 +3,10 @@ package com.mightyoung.softwarefactory.platformadmin.digitaltwin;
 import com.mightyoung.softwarefactory.authorization.ManagedSessionSensitiveSecurityTransaction;
 import com.mightyoung.softwarefactory.authorization.PostgresAuthorizationWriteGuard;
 import com.mightyoung.softwarefactory.identity.*;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -15,6 +18,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static com.mightyoung.softwarefactory.identity.SessionSensitiveContracts.Enforcement.ENFORCING;
 import static com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPublicationPolicy.*;
@@ -38,7 +47,7 @@ class StudioPublishedVersionsPostgresTest {
     private final StudioPublishedVersions versions = new StudioPublishedVersions(source, boundaries,
             new StudioScopedAuthorization(source, boundaries, human));
 
-    @Test void realVersionsRespectScreenGrantsVersionPinningAndAuditRollback() {
+    @BeforeEach void checkFixtureAndStubCheckedSession() {
         assertEquals("msf-studio-write-pg18-fixture-v1", jdbc.queryForObject("select id from public.studio_write_fixture", String.class));
         when(human.requireGuardedCheckedCurrent(any(), any())).thenAnswer(invocation -> {
             var scope = invocation.getArgument(0, HumanSessionAuthorityTransaction.WriteScope.class);
@@ -58,6 +67,9 @@ class StudioPublishedVersionsPostgresTest {
             when(authority.observedAt(request, proof)).thenReturn(time);
             return authority;
         });
+    }
+
+    @Test void realVersionsRespectScreenGrantsVersionPinningAndAuditRollback() {
         var publisherA = request(A, 4);
         var playerA = request(A, 5);
         var publisherB = request(B, 4);
@@ -83,7 +95,10 @@ class StudioPublishedVersionsPostgresTest {
         assertArrayEquals(StudioDraftDecoder.decode(other).canonicalBytes(), read(playerB, targetB, 1L).orElseThrow().canonicalBytes());
         assertThrows(Forbidden.class, () -> read(playerA, targetB, 1L));
         assertThrows(Forbidden.class, () -> read(publisherA, targetA, 1L));
-        assertEquals(2, jdbc.queryForObject("select count(*) from public.audit_event where tenant_id=? and action='studio.publication.append'", Integer.class, A));
+        assertEquals(2, jdbc.queryForObject("""
+                select count(*) from public.audit_event
+                 where tenant_id=? and action='studio.publication.append' and diff_redacted->>'screenKey'=?
+                """, Integer.class, A, SCREEN));
         var immutable = assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () -> jdbc.update(
                 "update public.studio_publication set canonical_bytes=canonical_bytes where tenant_id=? and screen_key=?", A, SCREEN));
         assertEquals("23514", ((java.sql.SQLException) immutable.getMostSpecificCause()).getSQLState());
@@ -92,7 +107,153 @@ class StudioPublishedVersionsPostgresTest {
         assertEquals("23514", ((java.sql.SQLException) badDigest.getMostSpecificCause()).getSQLState());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void concurrentFirstPublishUsesOnlyCommittedHead(boolean commitFirst) throws Exception {
+        var target = new Target(A, commitFirst ? "race-commit" : "race-rollback");
+        var firstTrace = UUID.randomUUID();
+        var secondTrace = UUID.randomUUID();
+        var firstPayload = draft(target.screenKey(), 2);
+        var secondPayload = draft(target.screenKey(), 3);
+        var firstPublisher = request(A, 4);
+        var secondPublisher = request(A, 7);
+        var staged = new CompletableFuture<Integer>();
+        var competing = new CompletableFuture<Integer>();
+        var finishFirst = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> publish(firstPublisher, target, 0, firstPayload, firstTrace,
+                    pid -> {}, decision -> {
+                        assertEquals(Outcome.APPEND, decision.outcome());
+                        staged.complete(backendPid());
+                        awaitRelease(finishFirst);
+                    }, !commitFirst));
+            try {
+                int firstPid = staged.get(5, TimeUnit.SECONDS);
+                var second = workers.submit(() -> publish(secondPublisher, target, 0, secondPayload, secondTrace,
+                        competing::complete, decision -> {}, false));
+                int secondPid = competing.get(3, TimeUnit.SECONDS);
+                assertNotEquals(firstPid, secondPid);
+                awaitDatabaseBlock(firstPid, secondPid);
+                finishFirst.countDown();
+
+                assertEquals(1, first.get(6, TimeUnit.SECONDS).version());
+                if (commitFirst) {
+                    var conflict = assertThrows(ExecutionException.class, () -> second.get(6, TimeUnit.SECONDS));
+                    assertInstanceOf(VersionConflict.class, conflict.getCause());
+                } else {
+                    var decision = second.get(6, TimeUnit.SECONDS);
+                    assertEquals(Outcome.APPEND, decision.outcome());
+                    assertEquals(1, decision.version());
+                }
+            } finally {
+                finishFirst.countDown();
+            }
+        }
+        var player = request(A, 5);
+        var persisted = read(player, target, null).orElseThrow();
+        assertEquals(1, persisted.version());
+        assertArrayEquals(StudioDraftDecoder.decode(commitFirst ? firstPayload : secondPayload).canonicalBytes(),
+                persisted.canonicalBytes());
+        assertEquals(1, jdbc.queryForObject("select count(*) from public.studio_publication where tenant_id=? and screen_key=?",
+                Integer.class, A, target.screenKey()));
+        assertEquals(List.of((commitFirst ? firstTrace : secondTrace).toString()), jdbc.queryForList("""
+                select trace_id from public.audit_event
+                 where tenant_id=? and action='studio.publication.append' and resource_id=?
+                """, String.class, A, StudioAccessChanges.screenAuditId(A, target.screenKey())));
+    }
+
+    @Test void retirementDeniesNewPlayerReadsWithoutRewritingPinnedSnapshotOrOtherTenant() throws Exception {
+        var targetA = new Target(A, "retire-with-publication");
+        var targetB = new Target(B, targetA.screenKey());
+        var publisherA = request(A, 4);
+        var playerA = request(A, 5);
+        var playerB = request(B, 2);
+        var payloadA = draft(targetA.screenKey(), 4);
+        var payloadB = draft(targetB.screenKey(), 5);
+        assertEquals(1, publish(publisherA, targetA, 0, payloadA, UUID.randomUUID()).version());
+        assertEquals(1, publish(request(B, 4), targetB, 0, payloadB, UUID.randomUUID()).version());
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var readTx = new TransactionTemplate(transactions);
+            readTx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+            readTx.setReadOnly(true);
+            readTx.executeWithoutResult(status -> {
+                pin(A);
+                int readPid = backendPid();
+                boundaries.withRead(playerA, proof -> {
+                    assertEquals(1, versions.read(playerA, proof, targetA, null).orElseThrow().version());
+                    var retired = worker.submit(() -> retire(publisherA, targetA, readPid));
+                    try {
+                        assertTrue(retired.get(6, TimeUnit.SECONDS));
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Interrupted waiting for retirement", failure);
+                    } catch (java.util.concurrent.TimeoutException | ExecutionException failure) {
+                        throw new AssertionError("Retirement did not commit independently", failure);
+                    }
+                    assertArrayEquals(StudioDraftDecoder.decode(payloadA).canonicalBytes(),
+                            versions.read(playerA, proof, targetA, 1L).orElseThrow().canonicalBytes());
+                    return null;
+                });
+            });
+        }
+        assertThrows(Forbidden.class, () -> read(playerA, targetA, null));
+        assertThrows(Forbidden.class, () -> read(playerA, targetA, 1L));
+        assertArrayEquals(StudioDraftDecoder.decode(payloadB).canonicalBytes(),
+                read(playerB, targetB, 1L).orElseThrow().canonicalBytes());
+        assertEquals(1, jdbc.queryForObject("select count(*) from public.studio_publication where tenant_id=? and screen_key=?",
+                Integer.class, A, targetA.screenKey()));
+        assertEquals(1, jdbc.queryForObject("select count(*) from public.studio_screen_player_reader where tenant_id=? and screen_key=?",
+                Integer.class, A, targetA.screenKey()));
+    }
+
+    private int backendPid() {
+        return jdbc.queryForObject("select pg_backend_pid()", Integer.class);
+    }
+
+    private void awaitDatabaseBlock(int firstPid, int secondPid) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        do {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    select ? = any(pg_blocking_pids(?))
+                       and exists (select from pg_locks where pid=? and locktype='advisory' and not granted)
+                    """, Boolean.class, firstPid, secondPid, secondPid))) return;
+            Thread.sleep(15);
+        } while (System.nanoTime() < deadline);
+        fail("PostgreSQL did not report the second publisher waiting on the first publisher's advisory lock");
+    }
+
+    private static void awaitRelease(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS), "Timed out holding staged publication");
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted holding staged publication", failure);
+        }
+    }
+
+    private boolean retire(CapturedHumanRequest manager, Target target, int readPid) {
+        var tx = new TransactionTemplate(transactions);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        var changes = new StudioAccessChanges(source, boundaries, human, new StudioAccessManager(boundaries));
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            pin(target.tenantId());
+            jdbc.execute("set local lock_timeout='3s'");
+            assertNotEquals(readPid, backendPid());
+            guard.forGlobalSecurityChange(List.of(target.tenantId()));
+            var scope = new HumanSessionAuthorityTransaction.WriteScope(manager,
+                    HumanSessionAuthorityTransaction.Guard.GLOBAL_SECURITY, List.of(target.tenantId()));
+            return boundaries.withGuarded(scope, proof -> changes.changeScreen(scope, proof, target.screenKey(),
+                    StudioAccessChanges.ScreenAction.RETIRE, UUID.randomUUID()));
+        }));
+    }
+
     private Decision publish(CapturedHumanRequest request, Target target, long expected, byte[] payload, UUID trace) {
+        return publish(request, target, expected, payload, trace, pid -> {}, decision -> {}, false);
+    }
+
+    private Decision publish(CapturedHumanRequest request, Target target, long expected, byte[] payload, UUID trace,
+                             Consumer<Integer> beforePublish, Consumer<Decision> afterStage, boolean rollback) {
         var tx = new TransactionTemplate(transactions);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         return tx.execute(status -> {
@@ -100,7 +261,11 @@ class StudioPublishedVersionsPostgresTest {
             guard.forFindingCommand(request.context().tenantId());
             var scope = new HumanSessionAuthorityTransaction.WriteScope(request,
                     HumanSessionAuthorityTransaction.Guard.FINDING_COMMAND, List.of(request.context().tenantId()));
-            return boundaries.withGuarded(scope, proof -> versions.publish(scope, proof, target, expected, payload, trace));
+            beforePublish.accept(backendPid());
+            var decision = boundaries.withGuarded(scope, proof -> versions.publish(scope, proof, target, expected, payload, trace));
+            afterStage.accept(decision);
+            if (rollback) status.setRollbackOnly();
+            return decision;
         });
     }
 
@@ -127,9 +292,13 @@ class StudioPublishedVersionsPostgresTest {
     }
 
     private static byte[] draft(int distance) {
+        return draft(SCREEN, distance);
+    }
+
+    private static byte[] draft(String screen, int distance) {
         return """
-            {"snapshotVersion":1,"scene":{"schemaVersion":1,"screenId":"published-floor","devices":[]},
+            {"snapshotVersion":1,"scene":{"schemaVersion":1,"screenId":"%s","devices":[]},
             "floorplan":{"walls":[{"id":1,"start":[0,0],"end":[%d,0]}],"zones":[]}}
-            """.formatted(distance).getBytes(StandardCharsets.UTF_8);
+            """.formatted(screen, distance).getBytes(StandardCharsets.UTF_8);
     }
 }
