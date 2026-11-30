@@ -1,0 +1,31 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Video face probe</title>
+<canvas id="model" style="display:block;width:640px;height:440px"></canvas>
+<video muted playsinline style="position:absolute;width:1px;height:1px;opacity:0"></video>
+<script type="module">
+import { mountEngine } from "../../core/EngineKernel.ts";
+const canvas = document.querySelector("#model");
+const video = document.querySelector("video");
+const source = document.createElement("canvas");
+source.width = 160;
+source.height = 90;
+const draw = source.getContext("2d");
+const stream = source.captureStream(15);
+video.srcObject = stream;
+let frame = 0;
+const timer = setInterval(() => {
+  draw.fillStyle = frame++ % 2 ? "#ff00ff" : "#f800f8";
+  draw.fillRect(0,0,160,90);
+}, 70);
+await video.play();
+const scene = {schemaVersion:1, screenId:"box-scene", devices:[
+  {id:"box",label:"Box",primitive:"box",position:[0,-1.5,0],size:[4,3,4],state:"normal"},
+]};
+const engine = mountEngine(canvas,scene, state => canvas.dataset.engine = state);
+window.videoSurfaceProbe = {
+  bind: (id="box") => engine.setVideoSurface(id,"+Z",video),
+  clear: () => engine.clearVideoSurface(),
+  swap: () => { engine.replaceScene({...scene,screenId:"new-scene"}); },
+  state: () => engine.setState("box","alarm"),
+};
+window.addEventListener("pagehide",()=>{ clearInterval(timer); engine.dispose(); for (const track of stream.getTracks()) track.stop(); });
+</script></html>

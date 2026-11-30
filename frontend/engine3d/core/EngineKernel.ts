@@ -1,7 +1,8 @@
+import { createBoxVideoSurface, type BoxVideoFace } from "./BoxVideoSurface.ts";
 import { paintPreviewThumbnail } from "./thumbnail.ts";
 import { createVisualReferenceSlot, type ReferencePoint } from "./visualReference.ts";
 import type { SourceUnit } from "./modelUnits.ts";
-import { Color, DirectionalLight, DoubleSide, GridHelper, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene, Vector3, WebGLRenderer } from "three";
+import { Color, DirectionalLight, DoubleSide, GridHelper, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene, SRGBColorSpace, Vector3, VideoTexture, WebGLRenderer } from "three";
 import { buildFloorplanGeometry, type FloorplanGeometrySnapshot } from "./floorplanGeometry.ts";
 import { PreviewSlot } from "./PreviewSlot.ts";
 import type { StaticGlb } from "./glbIntake.ts";
@@ -60,6 +61,46 @@ export function mountEngine(
   let disposed = false;
   let lost = false;
   const doc = canvas.ownerDocument;
+  let videoSurface: { id: string; sync(): void; dispose(): void } | undefined;
+  function clearVideoSurface() {
+    videoSurface?.dispose();
+    videoSurface = undefined;
+  }
+  function setVideoSurface(id: string, face: BoxVideoFace, video: HTMLVideoElement) {
+    // Player instances have no per-device material. Do not silently bind a detached anchor.
+    if (disposed || options.sceneMode === "player-readonly" || typeof video.requestVideoFrameCallback !== "function" ||
+        !sceneDocument.devices.some((device) => device.id === id && "primitive" in device && device.primitive === "box") ||
+        !objects.devices.has(id)) return false;
+    clearVideoSurface();
+    // The caller owns media playback, authorization and tracks.
+    const texture = new VideoTexture(video);
+    texture.colorSpace = SRGBColorSpace;
+    const surface = createBoxVideoSurface(texture, face);
+    let handle: number | undefined;
+    let ready = video.readyState >= 2 && !video.ended;
+    const frameReady = () => { ready = true; render(); listenFrames(); };
+    function listenFrames() { handle = video.requestVideoFrameCallback(frameReady); }
+    const unavailable = () => { ready = false; surface.clear(); render(); };
+    const stateEvents = ["emptied", "ended", "error", "waiting"] as const;
+    for (const event of stateEvents) video.addEventListener(event, unavailable);
+    videoSurface = {
+      id,
+      sync() {
+        if (ready && video.readyState >= 2 && !video.ended && !preview.current)
+          surface.paint(objects.devices.get(id), video.videoWidth, video.videoHeight);
+        else surface.clear();
+      },
+      dispose() {
+        if (handle !== undefined) video.cancelVideoFrameCallback(handle);
+        for (const event of stateEvents) video.removeEventListener(event, unavailable);
+        surface.dispose();
+        texture.dispose();
+      },
+    };
+    listenFrames();
+    render();
+    return true;
+  }
   function stop() {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
@@ -84,6 +125,7 @@ export function mountEngine(
         camera.lookAt(origin);
         camera.updateProjectionMatrix();
       }
+      videoSurface?.sync();
       renderer.render(scene, camera);
       if (thumbnail) {
         const { target, complete } = thumbnail;
@@ -117,6 +159,8 @@ export function mountEngine(
 
   return {
     focus,
+    setVideoSurface,
+    clearVideoSurface() { clearVideoSurface(); render(); },
     replaceFloorplan(snapshot: FloorplanGeometrySnapshot) {
       if (disposed) return false;
       const next = buildFloorplanGeometry(snapshot);
@@ -208,6 +252,9 @@ export function mountEngine(
       if (disposed) return false;
       const previous = objects;
       objects = buildSceneObjects(next, options.sceneMode);
+      if (videoSurface && (next.screenId !== sceneDocument.screenId ||
+          !next.devices.some((device) => device.id === videoSurface?.id && "primitive" in device && device.primitive === "box"))) clearVideoSurface();
+      sceneDocument = next;
       scene.remove(previous.group);
       previous.dispose();
       objects.group.visible = !preview.current;
@@ -229,6 +276,7 @@ export function mountEngine(
       canvas.removeEventListener("webglcontextlost", lose);
       canvas.removeEventListener("webglcontextrestored", restore);
       clearModel();
+      clearVideoSurface();
       previewMaterial.dispose();
       visualReference?.dispose();
       visualReference = null;
