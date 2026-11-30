@@ -4,6 +4,7 @@ on:
     paths:
       - 'backend/**'
       - 'tools/ledger-configuration/**'
+      - 'tools/studio-authorization/**'
       - '.github/workflows/ledger-configuration-ci.yml'
       - 'pom.xml'
   push:
@@ -11,6 +12,7 @@ on:
     paths:
       - 'backend/**'
       - 'tools/ledger-configuration/**'
+      - 'tools/studio-authorization/**'
       - '.github/workflows/ledger-configuration-ci.yml'
       - 'pom.xml'
   workflow_dispatch:
@@ -58,3 +60,16 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f backend/src/main/resources/db/operator/V37-runtime-grants.sql
       - name: Verify permissions, version history, concurrency and tenant isolation
         run: ./mvnw -B -ntp -pl backend -am test -Dtest=LedgerConfigurationServiceTest,LedgerConfigurationPostgresTest,RuntimeLedger*Test -Dsurefire.failIfNoSpecifiedTests=false
+      - name: Verify Studio access separation in its own disposable database
+        env:
+          FIXTURE_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          [[ "$FIXTURE_CONTAINER" =~ ^[0-9a-f]{64}$ ]]
+          createdb --maintenance-db="$PGDATABASE" msf_studio_auth_test
+          fixture=/tmp/msf-studio-auth-ci
+          migration=backend/src/main/resources/db/migration
+          probe=tools/studio-authorization
+          docker exec "$FIXTURE_CONTAINER" mkdir -p "$fixture/$migration" "$fixture/$probe"
+          docker cp "$migration/V38__studio_scoped_authorization.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
+          docker cp "$probe/verify-pg18.sql" "$FIXTURE_CONTAINER:$fixture/$probe/"
+          docker exec --env PGPASSWORD "$FIXTURE_CONTAINER" psql -X -h 127.0.0.1 -U postgres -d msf_studio_auth_test -f "$fixture/$probe/verify-pg18.sql"
