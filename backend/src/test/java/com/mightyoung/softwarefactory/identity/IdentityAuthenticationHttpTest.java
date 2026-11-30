@@ -1,6 +1,15 @@
 package com.mightyoung.softwarefactory.identity;
 
 import jakarta.servlet.http.HttpSession;
+import com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPlayerController;
+import com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPlayerPublication;
+import com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPlayerReads;
+import com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPublicationPolicy;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -50,7 +59,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest(controllers = {AuthenticationSessionController.class, CurrentSessionController.class})
+@WebMvcTest(controllers = {AuthenticationSessionController.class, CurrentSessionController.class, StudioPlayerController.class},
+        properties = "msf.studio-player.http.enabled=true")
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 @Import({SecurityConfiguration.class, SessionContextResolver.class,
         CurrentSessionService.class,
@@ -85,6 +95,41 @@ class IdentityAuthenticationHttpTest {
         authorizationSnapshotState.snapshot.set(snapshot("ACTIVE", "HUMAN", ACTOR_ID, ACCOUNT_ID));
         currentSessionReadState.current.set(Optional.of(syntheticCurrentSession()));
         currentSessionReadState.credentialVersion.set(1L);
+    }
+
+    @MockitoBean private StudioPlayerReads studioReads;
+
+    @Test
+    @Order(30)
+    void publishedPlayerUsesVerifiedSessionAndWritesOnlyTheReturnedVersion() throws Exception {
+        String path = "/api/v1/studio-player/screens/test-floor/snapshot";
+        mvc.perform(get(path)).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("AUTH_REQUIRED"));
+        verifyNoInteractions(studioReads);
+        var bytes = "{\"scene\":{\"screenId\":\"test-floor\"}}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        when(studioReads.read(any(), eq("test-floor"), eq(2L))).thenAnswer(call -> {
+            var request = call.getArgument(0, CapturedHumanRequest.class);
+            assertThat(request.context().tenantId()).isEqualTo(TENANT_ID);
+            return Optional.of(new StudioPlayerPublication.Published(
+                    new StudioPublicationPolicy.Target(TENANT_ID, "test-floor"), 2, "a".repeat(64), bytes));
+        });
+        mvc.perform(get(path).param("version", "2").session(authenticatedSession()).header("If-None-Match", "*"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "private, no-store"))
+                .andExpect(header().string("X-Studio-Publication-Version", "2"))
+                .andExpect(content().bytes(bytes));
+        when(studioReads.read(any(), eq("test-floor"), eq(9L))).thenReturn(Optional.empty());
+        mvc.perform(get(path).param("version", "9").session(authenticatedSession()))
+                .andExpect(status().isNotFound()).andExpect(header().doesNotExist("ETag"))
+                .andExpect(header().doesNotExist("X-Studio-Publication-Version"))
+                .andExpect(jsonPath("$.code").value("RESOURCE_NOT_VISIBLE"));
+        when(studioReads.read(any(), eq("test-floor"), eq(0L))).thenThrow(new StudioPublicationPolicy.Forbidden());
+        mvc.perform(get(path).param("tenant", "not-a-trusted-tenant").session(authenticatedSession()))
+                .andExpect(status().isForbidden()).andExpect(header().string("Cache-Control", "private, no-store"))
+                .andExpect(jsonPath("$.code").value("ACTION_DENIED"));
+        mvc.perform(post(path).session(authenticatedSession())).andExpect(status().isForbidden());
+        mvc.perform(post(path).session(authenticatedSession()).with(validCsrf())).andExpect(status().isMethodNotAllowed());
+        verify(studioReads, never()).read(any(), anyString(), isNull());
     }
 
     @Test

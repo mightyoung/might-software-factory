@@ -35,3 +35,17 @@ grant path before reading immutable versions. A requested version never falls ba
 route, grant, media connection, or production configuration is introduced by this slice. The existing
 PG18 fixture exercises the entry point with a restricted role, two tenants sharing a screen key,
 explicit pins, missing versions and a caller without a Player grant.
+
+## Opt-in read-only HTTP
+
+`msf.studio-player.http.enabled=true` registers
+`GET /api/v1/studio-player/screens/{screenKey}/snapshot[?version=<positive int64>]`.
+It is off by default. The caller cannot select a tenant. An authenticated session is required and the
+database read still checks current session authority and the per-screen grant. A missing explicit
+version returns 404, never the latest bytes. The canonical JSON bytes, ETag, and
+`X-Studio-Publication-Version` are returned only for an authorized version with `private, no-store`;
+conditional headers do not result in a 304. This does not add a publish route or video source
+resolution. Before enabling anywhere outside an isolated fixture, the runtime role must already have
+the applicable read privileges on `studio_screen`, `studio_screen_player_reader`, and
+`studio_publication` under RLS, plus the existing enforcing session authority and retained keys.
+The flag does not grant database privileges, assign screen access, or change deployment configuration.

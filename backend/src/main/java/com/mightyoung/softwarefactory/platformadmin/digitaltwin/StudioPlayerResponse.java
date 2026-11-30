@@ -4,7 +4,7 @@ import java.util.Map;
 
 import static com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPublicationPolicy.*;
 
-/** Dormant response mapping. No sessions, transport handlers, cache lookup, or conditional GET. */
+/** Response mapping. No sessions, cache lookup, or conditional GET. */
 public sealed interface StudioPlayerResponse permits StudioPlayerResponse.Content, StudioPlayerResponse.Failure {
     int status();
     Map<String, String> headers();
@@ -22,13 +22,14 @@ public sealed interface StudioPlayerResponse permits StudioPlayerResponse.Conten
 
     final class Content implements StudioPlayerResponse {
         private final StudioPlayerPublication.Published publication;
-        private Content(StudioPlayerPublication.Published publication) { this.publication = publication; }
+        Content(StudioPlayerPublication.Published publication) { this.publication = publication; }
 
         @Override public int status() { return 200; }
         @Override public Map<String, String> headers() {
             return Map.of("Content-Type", "application/json", "Cache-Control", "private, no-store",
                     "ETag", "\"" + publication.canonicalSha256() + "\"");
         }
+        long version() { return publication.version(); }
         public byte[] bytes() { return publication.canonicalBytes(); }
     }
 
