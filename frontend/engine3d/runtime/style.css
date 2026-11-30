@@ -42,3 +42,6 @@ fieldset p { overflow-wrap: anywhere; }
 #video-slots video { width: 100%; aspect-ratio: 16/9; background: #123b35; display: block; margin: .4rem 0; }
 
 #model-thumbnail { width: 128px; height: 96px; }
+
+.surface-preview { margin-top: 1rem; }
+.surface-media { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }

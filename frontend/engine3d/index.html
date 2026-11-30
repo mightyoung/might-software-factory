@@ -107,6 +107,22 @@
           <canvas id="viewport" aria-label="合成设备三维视口"></canvas>
           <div id="resize-gizmo" aria-hidden="true"></div>
         </div>
+        <details class="surface-preview">
+          <summary>视频贴面预览</summary>
+          <p>视频只显示在所选盒体表面。文件仅在当前页面播放，不上传，不写入草稿或放映文件。</p>
+          <form id="surface-preview" class="floorplan-controls">
+            <label>贴面设备 <select id="surface-device" required></select></label>
+            <label>设备表面 <select id="surface-face" required>
+              <option value="+Z">正面 (+Z)</option><option value="-Z">背面 (-Z)</option>
+              <option value="+X">右面 (+X)</option><option value="-X">左面 (-X)</option>
+              <option value="+Y">顶面 (+Y)</option><option value="-Y">底面 (-Y)</option>
+            </select></label>
+            <label>本地视频 <input id="surface-file" type="file" accept=".mp4,.webm,video/mp4,video/webm" required></label>
+            <button id="surface-apply" type="submit">应用贴面</button>
+            <button id="surface-stop" type="button" disabled>停止贴面</button>
+            <span id="surface-status" role="status">请选择本地视频。</span>
+          </form>
+        </details>
       </section>
     </div>
     <section class="floorplan" aria-labelledby="video-label">
