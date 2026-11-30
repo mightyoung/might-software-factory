@@ -49,3 +49,11 @@ resolution. Before enabling anywhere outside an isolated fixture, the runtime ro
 the applicable read privileges on `studio_screen`, `studio_screen_player_reader`, and
 `studio_publication` under RLS, plus the existing enforcing session authority and retained keys.
 The flag does not grant database privileges, assign screen access, or change deployment configuration.
+
+## Browser Player
+
+On the same authenticated origin, open the Player and expand “联机读取已发布场景”. Enter a screen
+key and optionally an exact version. The browser displays the actual publication version without
+numeric rounding, rejects mismatches and keeps the last requested load authoritative. Requests
+are sent only on submit. Offline exports retain their existing format and local loading never
+requests the snapshot API or media. This does not resolve live streams.
