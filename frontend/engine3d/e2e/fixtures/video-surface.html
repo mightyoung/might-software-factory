@@ -24,6 +24,10 @@ const engine = mountEngine(canvas,scene, state => canvas.dataset.engine = state)
 window.videoSurfaceProbe = {
   bind: (id="box") => engine.setVideoSurface(id,"+Z",video),
   clear: () => engine.clearVideoSurface(),
+  pause: () => video.pause(),
+  play: () => video.play(),
+  disconnect: () => { video.srcObject = null; },
+  reconnect: () => { video.srcObject = stream; return video.play(); },
   swap: () => { engine.replaceScene({...scene,screenId:"new-scene"}); },
   state: () => engine.setState("box","alarm"),
 };

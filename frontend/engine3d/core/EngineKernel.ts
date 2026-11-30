@@ -78,6 +78,7 @@ export function mountEngine(
     const surface = createBoxVideoSurface(texture, face);
     let handle: number | undefined;
     let ready = video.readyState >= 2 && !video.ended;
+    if (ready) texture.needsUpdate = true; // A paused decoded source might not emit another frame.
     const frameReady = () => { ready = true; render(); listenFrames(); };
     function listenFrames() { handle = video.requestVideoFrameCallback(frameReady); }
     const unavailable = () => { ready = false; surface.clear(); render(); };

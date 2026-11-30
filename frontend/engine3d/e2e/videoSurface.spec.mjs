@@ -24,11 +24,17 @@ test("decoded video is composited into the box and released when cleared or chan
     }, png.toString("base64"));
   };
   expect(await coloredPixels()).toBe(0);
+  await page.evaluate(()=>window.videoSurfaceProbe.pause());
   expect(await page.evaluate(()=>window.videoSurfaceProbe.bind())).toBe(true);
   await expect.poll(coloredPixels).toBeGreaterThan(100);
+  await page.evaluate(()=>window.videoSurfaceProbe.play());
   expect(await page.evaluate(()=>window.videoSurfaceProbe.bind("missing"))).toBe(false);
   await expect.poll(coloredPixels).toBeGreaterThan(100);
   await page.evaluate(()=>window.videoSurfaceProbe.state());
+  await expect.poll(coloredPixels).toBeGreaterThan(100);
+  await page.evaluate(()=>window.videoSurfaceProbe.disconnect());
+  await expect.poll(coloredPixels).toBe(0);
+  await page.evaluate(()=>window.videoSurfaceProbe.reconnect());
   await expect.poll(coloredPixels).toBeGreaterThan(100);
   await page.evaluate(()=>window.videoSurfaceProbe.clear());
   await expect.poll(coloredPixels).toBe(0);
