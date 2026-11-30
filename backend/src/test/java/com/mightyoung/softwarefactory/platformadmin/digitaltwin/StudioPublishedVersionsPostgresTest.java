@@ -95,6 +95,28 @@ class StudioPublishedVersionsPostgresTest {
         assertArrayEquals(StudioDraftDecoder.decode(other).canonicalBytes(), read(playerB, targetB, 1L).orElseThrow().canonicalBytes());
         assertThrows(Forbidden.class, () -> read(playerA, targetB, 1L));
         assertThrows(Forbidden.class, () -> read(publisherA, targetA, 1L));
+        // Exercise the application entry point on a restricted connection, not on the fixture owner.
+        var restricted = new DriverManagerDataSource(source.getUrl() + "?options=-c%20role%3Dmsf_studio_auth_fixture_writer",
+                "postgres", System.getenv("PGPASSWORD"));
+        var restrictedTransactions = new DataSourceTransactionManager(restricted);
+        var restrictedBoundaries = new ManagedSessionSensitiveSecurityTransaction(restricted, restrictedTransactions,
+                new PostgresAuthorizationWriteGuard(restricted));
+        var reads = new StudioPlayerReads(restricted, restrictedBoundaries, human);
+        assertEquals("msf_studio_auth_fixture_writer", new JdbcTemplate(restricted)
+                .queryForObject("select current_user", String.class));
+        assertArrayEquals(StudioDraftDecoder.decode(first).canonicalBytes(),
+                reads.read(playerA, SCREEN, 1L).orElseThrow().canonicalBytes());
+        assertEquals(2, reads.read(playerA, SCREEN, null).orElseThrow().version());
+        assertTrue(reads.read(playerA, SCREEN, 3L).isEmpty());
+        assertArrayEquals(StudioDraftDecoder.decode(other).canonicalBytes(),
+                reads.read(playerB, SCREEN, 1L).orElseThrow().canonicalBytes());
+        assertThrows(Forbidden.class, () -> reads.read(publisherA, SCREEN, 1L));
+        assertThrows(Forbidden.class, () -> reads.read(publisherA, SCREEN, 0L));
+        assertThrows(StudioPlayerPublication.InvalidVersion.class, () -> reads.read(playerA, SCREEN, 0L));
+        var ambient = new TransactionTemplate(restrictedTransactions);
+        ambient.executeWithoutResult(status ->
+                assertThrows(SessionSensitiveException.class, () -> reads.read(playerA, SCREEN, 1L)));
+
         assertEquals(2, jdbc.queryForObject("""
                 select count(*) from public.audit_event
                  where tenant_id=? and action='studio.publication.append' and diff_redacted->>'screenKey'=?
