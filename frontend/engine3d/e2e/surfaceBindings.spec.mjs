@@ -2,11 +2,16 @@ import { expect, test } from "@playwright/test";
 
 test("Studio retains an imported surface reference without attempting to play it", async ({ page, baseURL }) => {
   const foreign = [];
+  const networkAfterLoad = [];
+  let loaded = false;
   const origin = new URL(baseURL).origin;
   page.on("request", request => {
-    if (request.url().startsWith("http") && new URL(request.url()).origin !== origin) foreign.push(request.url());
+    if (!request.url().startsWith("http")) return;
+    if (new URL(request.url()).origin !== origin) foreign.push(request.url());
+    if (loaded && ["xhr", "fetch", "media"].includes(request.resourceType())) networkAfterLoad.push(request.url());
   });
   await page.goto("/");
+  loaded = true;
   const binding = { deviceId: "box", face: "+Z", sourceRef: "vid_0123456789abcdef0123456789abcdef" };
   const snapshot = {
     snapshotVersion: 1,
@@ -28,4 +33,5 @@ test("Studio retains an imported surface reference without attempting to play it
   expect(JSON.parse(Buffer.concat(chunks).toString()).videoSurfaces).toEqual([binding]);
   await expect(page.locator("video")).toHaveCount(0);
   expect(foreign).toEqual([]);
+  expect(networkAfterLoad).toEqual([]);
 });
