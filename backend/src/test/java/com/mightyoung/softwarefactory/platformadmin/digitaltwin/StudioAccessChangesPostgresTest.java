@@ -136,8 +136,16 @@ class StudioAccessChangesPostgresTest {
         assertFalse(jdbc.queryForObject(StudioScopedAuthorization.READ_SQL, Boolean.class, TENANT, playerId, key));
         assertTrue(jdbc.queryForObject(StudioScopedAuthorization.READ_SQL, Boolean.class, otherTenant, OTHER, key));
         assertEquals(1L, jdbc.queryForObject("select auth_epoch from public.tenant_member where tenant_id=? and id=?", Long.class, TENANT, playerId));
-        assertEquals(2, jdbc.queryForObject("select count(*) from public.audit_event where tenant_id=? and resource_type='studio_screen' and action like 'studio.screen.%'", Integer.class, TENANT));
-        assertEquals(1, jdbc.queryForObject("select count(distinct resource_id) from public.audit_event where tenant_id=? and resource_type='studio_screen' and action like 'studio.screen.%'", Integer.class, TENANT));
+        var audit = jdbc.queryForList("""
+                select action, resource_id from public.audit_event
+                 where tenant_id=? and resource_type='studio_screen' and action like 'studio.screen.%'
+                   and diff_redacted->>'screenKey'=?
+                 order by action
+                """, TENANT, key);
+        assertEquals(List.of("studio.screen.register", "studio.screen.retire"),
+                audit.stream().map(row -> row.get("action")).toList());
+        var screenId = StudioAccessChanges.screenAuditId(TENANT, key);
+        assertEquals(List.of(screenId, screenId), audit.stream().map(row -> row.get("resource_id")).toList());
         assertTrue(guarded(tx, jdbc, guard, boundaries, manager,
                 (scope, proof) -> changes.apply(scope, proof, new StudioAccessChanges.Change(playerId, key, REVOKE_READ, UUID.randomUUID()))));
         assertEquals(2L, jdbc.queryForObject("select auth_epoch from public.tenant_member where tenant_id=? and id=?", Long.class, TENANT, playerId));

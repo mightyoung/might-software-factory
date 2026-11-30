@@ -95,7 +95,10 @@ class StudioPublishedVersionsPostgresTest {
         assertArrayEquals(StudioDraftDecoder.decode(other).canonicalBytes(), read(playerB, targetB, 1L).orElseThrow().canonicalBytes());
         assertThrows(Forbidden.class, () -> read(playerA, targetB, 1L));
         assertThrows(Forbidden.class, () -> read(publisherA, targetA, 1L));
-        assertEquals(2, jdbc.queryForObject("select count(*) from public.audit_event where tenant_id=? and action='studio.publication.append'", Integer.class, A));
+        assertEquals(2, jdbc.queryForObject("""
+                select count(*) from public.audit_event
+                 where tenant_id=? and action='studio.publication.append' and diff_redacted->>'screenKey'=?
+                """, Integer.class, A, SCREEN));
         var immutable = assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () -> jdbc.update(
                 "update public.studio_publication set canonical_bytes=canonical_bytes where tenant_id=? and screen_key=?", A, SCREEN));
         assertEquals("23514", ((java.sql.SQLException) immutable.getMostSpecificCause()).getSQLState());
