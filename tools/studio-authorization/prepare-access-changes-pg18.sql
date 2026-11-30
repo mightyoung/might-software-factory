@@ -21,6 +21,7 @@ create table public.audit_event(
     primary key(tenant_id,id),
     constraint fixture_audit_rejection check(trace_id <> 'ffffffff-ffff-4fff-8fff-ffffffffffff'));
 \ir ../../backend/src/main/resources/db/migration/V38__studio_scoped_authorization.sql
+\ir ../../backend/src/main/resources/db/migration/V39__studio_access_managers.sql
 insert into public.tenant values ('10000000-0000-4000-8000-000000000001'), ('20000000-0000-4000-8000-000000000001');
 insert into public.tenant_member values
  ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000002','ACTIVE',0),
@@ -28,11 +29,21 @@ insert into public.tenant_member values
 insert into public.studio_screen values
  ('10000000-0000-4000-8000-000000000001','floor',null),
  ('20000000-0000-4000-8000-000000000001','floor',null);
+insert into public.tenant_member values
+ ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000004','ACTIVE',0),
+ ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000005','ACTIVE',0),
+ ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000006','INACTIVE',0),
+ ('20000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000004','ACTIVE',0);
+insert into public.studio_access_manager values
+ ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000004'),
+ ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000006'),
+ ('20000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000004');
 create table public.studio_write_fixture(id text primary key check(id='msf-studio-write-pg18-fixture-v1'));
 insert into public.studio_write_fixture values('msf-studio-write-pg18-fixture-v1');
 create role msf_studio_auth_fixture_writer nologin nosuperuser nobypassrls;
-grant select on public.studio_screen, public.tenant_member, public.audit_event to msf_studio_auth_fixture_writer;
+grant select on public.studio_access_manager, public.studio_screen, public.tenant_member, public.audit_event to msf_studio_auth_fixture_writer;
 grant select, insert, delete on public.studio_tenant_scene_admin, public.studio_screen_player_reader to msf_studio_auth_fixture_writer;
+grant insert(tenant_id,screen_key), update(retired_at) on public.studio_screen to msf_studio_auth_fixture_writer;
 grant update(auth_epoch) on public.tenant_member to msf_studio_auth_fixture_writer;
 grant insert on public.audit_event to msf_studio_auth_fixture_writer;
 commit;

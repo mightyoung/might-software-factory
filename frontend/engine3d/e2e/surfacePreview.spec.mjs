@@ -59,6 +59,25 @@ test("Studio applies local video to a model face and leaves it out of saved scen
   await expect(video).toHaveCount(1);
   await expect.poll(showsVideo).toBe(true);
 
+  await page.evaluate(() => {
+    const play = HTMLMediaElement.prototype.play;
+    let intercept = true;
+    HTMLMediaElement.prototype.play = function () {
+      if (!intercept || !this.classList.contains("surface-media")) return play.call(this);
+      intercept = false;
+      return new Promise(resolve => { window.finishStaleSurfacePlay = resolve; });
+    };
+  });
+  await file.setInputFiles({ name: "pending.webm", mimeType: "video/webm", buffer: Buffer.from(generated) });
+  await page.getByRole("button", { name: "应用贴面" }).click();
+  await expect(status).toHaveText("正在读取本地视频…");
+  await file.setInputFiles({ name: "invalid.txt", mimeType: "text/plain", buffer: Buffer.from("invalid") });
+  await page.getByRole("button", { name: "应用贴面" }).click();
+  await page.evaluate(() => window.finishStaleSurfacePlay());
+  await expect(status).toContainText("不超过 64 MiB");
+  await expect(video).toHaveCount(1);
+  await expect.poll(showsVideo).toBe(true);
+
   const exportPromise = page.waitForEvent("download");
   await page.locator("#snapshot-export").click();
   const exported = await exportPromise;

@@ -65,6 +65,8 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    discardPending();
+    stop.disabled = !active;
     const source = file.files?.[0];
     const target = availableBox(device.value);
     const targetFace = faces.find(item => item === face.value);
@@ -73,7 +75,6 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
       status.textContent = "请选择不超过 64 MiB 的 MP4 或 WebM 视频。";
       return;
     }
-    discardPending();
     const video = document.createElement("video");
     const candidate = { video, url: URL.createObjectURL(source), id: target.id, face: targetFace };
     pending = candidate;

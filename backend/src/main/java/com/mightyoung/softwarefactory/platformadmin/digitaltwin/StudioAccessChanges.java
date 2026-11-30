@@ -1,6 +1,7 @@
 package com.mightyoung.softwarefactory.platformadmin.digitaltwin;
 
 import com.mightyoung.softwarefactory.identity.CurrentHumanSessionAuthority;
+import com.mightyoung.softwarefactory.identity.CurrentTenantContext;
 import com.mightyoung.softwarefactory.identity.HumanSessionAuthorityTransaction;
 import com.mightyoung.softwarefactory.identity.SessionSensitiveException;
 import org.springframework.jdbc.datasource.ConnectionHolder;
@@ -8,9 +9,11 @@ import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Objects;
@@ -19,7 +22,7 @@ import java.util.UUID;
 import static com.mightyoung.softwarefactory.identity.SessionSensitiveContracts.Enforcement.ENFORCING;
 import static com.mightyoung.softwarefactory.platformadmin.digitaltwin.StudioPublicationPolicy.Forbidden;
 
-/** Dormant: no production manager policy binding, constructor registration, or transport entry point. */
+/** Dormant: no production manager enrollment, bean registration or transport entry point. */
 final class StudioAccessChanges {
     static final String ACTIVE_MEMBER_SQL = """
             select exists(select 1 from public.tenant_member where tenant_id=? and id=? and status='ACTIVE')
@@ -47,6 +50,29 @@ final class StudioAccessChanges {
              values(?,?,?,?,'studio_access',?,'SUCCESS',
                   jsonb_strip_nulls(jsonb_build_object('screenKey',cast(? as text))),?,'studio-access-v1',?)
             """;
+
+    static final String REGISTER_SCREEN_SQL = """
+            insert into public.studio_screen(tenant_id,screen_key) values(?,?)
+            on conflict (tenant_id,screen_key) do nothing
+            """;
+    static final String RETIRE_SCREEN_SQL = """
+            update public.studio_screen set retired_at=? where tenant_id=? and screen_key=? and retired_at is null
+            """;
+    static final String KNOWN_SCREEN_SQL = """
+            select exists(select 1 from public.studio_screen where tenant_id=? and screen_key=?)
+            """;
+    static final String SCREEN_AUDIT_SQL = """
+            insert into public.audit_event(tenant_id,id,actor_id,action,resource_type,resource_id,result,
+                  diff_redacted,trace_id,policy_version,occurred_at)
+             values(?,?,?,?,'studio_screen',?,'SUCCESS',
+                  jsonb_build_object('screenKey',cast(? as text)),?,'studio-access-v1',?)
+            """;
+
+    enum ScreenAction {
+        REGISTER("studio.screen.register"), RETIRE("studio.screen.retire");
+        private final String auditCode;
+        ScreenAction(String auditCode) { this.auditCode = auditCode; }
+    }
 
     enum Action {
         GRANT_PUBLISH(true, false, GRANT_PUBLISH_SQL, "studio.access.grant_publish"),
@@ -100,30 +126,8 @@ final class StudioAccessChanges {
     /** A change, the target member's epoch and its success audit always commit or roll back together. */
     boolean apply(HumanSessionAuthorityTransaction.WriteScope scope,
                   HumanSessionAuthorityTransaction.GuardedBoundary proof, Change change) {
-        if (!(TransactionSynchronizationManager.getResource(source) instanceof ConnectionHolder holder)
-                || !holder.isSynchronizedWithTransaction() || holder.isRollbackOnly()) throw SessionSensitiveException.unavailable();
-        try {
-            var context = scope.request().context();
+        return managed(scope, proof, (context, connection, time, sameBoundary) -> {
             var tenant = context.tenantId();
-            if (scope.guard() != HumanSessionAuthorityTransaction.Guard.GLOBAL_SECURITY
-                    || !scope.declaredTenants().equals(List.of(tenant))) throw SessionSensitiveException.unavailable();
-            var connection = holder.getConnection();
-            boundaries.requireGuarded(scope, proof, source, connection);
-            var checked = human.requireGuardedCheckedCurrent(scope, proof);
-            if (checked == null || checked.enforcement() != ENFORCING) throw SessionSensitiveException.unavailable();
-            var time = checked.observedAt(scope, proof);
-            if (time == null) throw SessionSensitiveException.unavailable();
-
-            Runnable sameBoundary = () -> {
-                if (TransactionSynchronizationManager.getResource(source) != holder || holder.getConnection() != connection
-                        || holder.isRollbackOnly() || !time.equals(checked.observedAt(scope, proof)))
-                    throw SessionSensitiveException.unavailable();
-                boundaries.requireGuarded(scope, proof, source, connection);
-            };
-            sameBoundary.run();
-            manager.requireManager(scope, proof, source, connection);
-            sameBoundary.run();
-
             var action = change.action();
             var member = change.memberId();
             var key = change.screenKey();
@@ -150,6 +154,73 @@ final class StudioAccessChanges {
                     member, key, change.traceId().toString(), time.atOffset(ZoneOffset.UTC)));
             sameBoundary.run();
             return true;
+        });
+    }
+
+    /** Retirement keeps the key and historical grants; fresh Player and publication checks deny the inactive screen. */
+    boolean changeScreen(HumanSessionAuthorityTransaction.WriteScope scope,
+                         HumanSessionAuthorityTransaction.GuardedBoundary proof,
+                         String screenKey, ScreenAction action, UUID traceId) {
+        return managed(scope, proof, (context, connection, time, sameBoundary) -> {
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(traceId);
+            var tenant = context.tenantId();
+            new StudioPublicationPolicy.Target(tenant, screenKey);
+            var timestamp = time.atOffset(ZoneOffset.UTC);
+            int rows = action == ScreenAction.REGISTER ? update(connection, REGISTER_SCREEN_SQL, tenant, screenKey)
+                    : update(connection, RETIRE_SCREEN_SQL, timestamp, tenant, screenKey);
+            sameBoundary.run();
+            if (rows == 0) {
+                // Active duplicate registration or already retired: no-op. A retired key never becomes active again.
+                String expected = action == ScreenAction.REGISTER ? StudioScopedAuthorization.ACTIVE_SCREEN_SQL : KNOWN_SCREEN_SQL;
+                boolean idempotent = exists(connection, expected, tenant, screenKey);
+                sameBoundary.run();
+                if (!idempotent) throw new Forbidden();
+                return false;
+            }
+            requireOne(rows);
+            // Stable audit identity only. The authoritative identity remains the tenant + screen key.
+            UUID auditResource = UUID.nameUUIDFromBytes(("studio-screen:" + tenant + ":" + screenKey)
+                    .getBytes(StandardCharsets.UTF_8));
+            requireOne(update(connection, SCREEN_AUDIT_SQL, tenant, UUID.randomUUID(), context.actorId(), action.auditCode,
+                    auditResource, screenKey, traceId.toString(), timestamp));
+            sameBoundary.run();
+            return true;
+        });
+    }
+
+    @FunctionalInterface
+    private interface ManagedWork {
+        boolean run(CurrentTenantContext context, Connection connection, Instant time, Runnable sameBoundary) throws SQLException;
+    }
+
+    private boolean managed(HumanSessionAuthorityTransaction.WriteScope scope,
+                            HumanSessionAuthorityTransaction.GuardedBoundary proof, ManagedWork work) {
+        if (!(TransactionSynchronizationManager.getResource(source) instanceof ConnectionHolder holder)
+                || !holder.isSynchronizedWithTransaction() || holder.isRollbackOnly()) throw SessionSensitiveException.unavailable();
+        try {
+            var context = scope.request().context();
+            var tenant = context.tenantId();
+            if (scope.guard() != HumanSessionAuthorityTransaction.Guard.GLOBAL_SECURITY
+                    || !scope.declaredTenants().equals(List.of(tenant))) throw SessionSensitiveException.unavailable();
+            var connection = holder.getConnection();
+            boundaries.requireGuarded(scope, proof, source, connection);
+            var checked = human.requireGuardedCheckedCurrent(scope, proof);
+            if (checked == null || checked.enforcement() != ENFORCING) throw SessionSensitiveException.unavailable();
+            var time = checked.observedAt(scope, proof);
+            if (time == null) throw SessionSensitiveException.unavailable();
+
+            Runnable sameBoundary = () -> {
+                if (TransactionSynchronizationManager.getResource(source) != holder || holder.getConnection() != connection
+                        || holder.isRollbackOnly() || !time.equals(checked.observedAt(scope, proof)))
+                    throw SessionSensitiveException.unavailable();
+                boundaries.requireGuarded(scope, proof, source, connection);
+            };
+            sameBoundary.run();
+            manager.requireManager(scope, proof, source, connection);
+            sameBoundary.run();
+
+            return work.run(context, connection, time, sameBoundary);
         } catch (Forbidden | SessionSensitiveException | IllegalArgumentException failure) {
             holder.setRollbackOnly();
             throw failure;
