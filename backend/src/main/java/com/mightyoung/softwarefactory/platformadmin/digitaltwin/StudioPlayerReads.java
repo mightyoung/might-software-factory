@@ -18,7 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /** Owns the read-only transaction for a published Player snapshot. No HTTP wiring. */
-final class StudioPlayerReads {
+public final class StudioPlayerReads {
     private final DataSource source;
     private final HumanSessionAuthorityTransaction boundaries;
     private final StudioPublishedVersions versions;
@@ -34,7 +34,7 @@ final class StudioPlayerReads {
         transaction.setTimeout(10);
     }
 
-    Optional<StudioPlayerPublication.Published> read(CapturedHumanRequest request, String screenKey, Long version) {
+    public Optional<StudioPlayerPublication.Published> read(CapturedHumanRequest request, String screenKey, Long version) {
         if (TransactionSynchronizationManager.isActualTransactionActive()
                 || TransactionSynchronizationManager.isSynchronizationActive()
                 || TransactionSynchronizationManager.hasResource(source)) throw SessionSensitiveException.unavailable();
