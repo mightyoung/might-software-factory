@@ -1,19 +1,6 @@
 import { DoubleSide, Euler, FrontSide, Mesh, MeshBasicMaterial, PlaneGeometry, type Texture } from "three";
 
-export type SceneVideoPlacement = {
-  mode: "floor" | "upright";
-  x: number; y: number; z: number;
-  width: number; height: number;
-  yaw: number;
-};
-
-export function validSceneVideoPlane({ mode, x, y, z, width, height, yaw }: SceneVideoPlacement) {
-  return (mode === "floor" || mode === "upright") &&
-    [x, y, z, width, height, yaw].every(Number.isFinite) &&
-    Math.abs(x) <= 10 && Math.abs(z) <= 10 &&
-    (mode === "floor" ? y === 0 : y >= height / 2 && y <= 10) &&
-    width >= 0.2 && width <= 20 && height >= 0.2 && height <= 20 && Math.abs(yaw) <= 180;
-}
+import { validSceneVideoPlane, type SceneVideoPlacement } from "../schema/sceneVideoPlacement.ts";
 
 export function createSceneVideoPlane(texture: Texture, placement: SceneVideoPlacement) {
   if (!validSceneVideoPlane(placement)) throw new RangeError("无效的场景视频面位置或尺寸。");

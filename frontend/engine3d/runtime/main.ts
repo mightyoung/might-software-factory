@@ -486,16 +486,20 @@ function downloadSnapshot(raw: string, filename: string) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function encodeDraft() {
+  return serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud(),
+    videoSurfaces, surfacePreview.snapshotPlacement());
+}
 document.querySelector("#player-export")!.addEventListener("click", async () => {
   try {
-    downloadSnapshot(await createPlayerSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud(), videoSurfaces)), "might-player-v1.json");
+    downloadSnapshot(await createPlayerSnapshot(encodeDraft()), "might-player-v1.json");
     snapshotError();
     draftStatus.textContent = "离线放映文件已交给浏览器下载。";
   } catch (cause) { snapshotError(cause instanceof Error ? cause.message : "放映文件生成失败。"); }
 });
 document.querySelector("#snapshot-export")!.addEventListener("click", () => {
   try {
-    downloadSnapshot(serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud(), videoSurfaces), "might-scene-draft.json");
+    downloadSnapshot(encodeDraft(), "might-scene-draft.json");
     snapshotError();
     draftStatus.textContent = "场景草稿已交给浏览器下载。";
   } catch (cause) {
@@ -518,6 +522,7 @@ importDraft.addEventListener("change", async () => {
     if (!commitScene(next.scene)) throw new Error("无法更新当前三维场景。");
     surfacePreview.setScene(sample, true);
     videoSurfaces = next.videoSurfaces;
+    surfacePreview.restorePlacement(next.sceneVideoPlacement);
     resizeHistory.clear();
     syncResizeHistory();
     visualReference.resetScene();
@@ -540,7 +545,7 @@ importDraft.addEventListener("change", async () => {
 mountSyntheticVideo();
 
 mountPublication(() => ({ screenId: sample.screenId,
-  raw: () => serializeStudioSnapshot(sample, planEditor.snapshot(), tourEditor.snapshot(), selectedHud(), videoSurfaces) }), downloadSnapshot);
+  raw: encodeDraft }), downloadSnapshot);
 
 
 const visualReference = mountAssetVerification((asset, bytes, point) => {

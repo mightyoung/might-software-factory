@@ -1,4 +1,4 @@
-import { validSceneVideoPlane, type SceneVideoPlacement } from "../core/SceneVideoPlane.ts";
+import { validSceneVideoPlane, type SceneVideoPlacement } from "../schema/sceneVideoPlacement.ts";
 import type { BoxVideoFace } from "../core/BoxVideoSurface.ts";
 import type { SceneDocument } from "../schema/scene.ts";
 
@@ -19,8 +19,12 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
   const file = form.querySelector<HTMLInputElement>("#surface-file")!;
   const apply = form.querySelector<HTMLButtonElement>("#surface-apply")!;
   const stop = form.querySelector<HTMLButtonElement>("#surface-stop")!;
+  const savePlacement = form.querySelector<HTMLButtonElement>("#surface-save-placement")!;
+  const clearPlacement = form.querySelector<HTMLButtonElement>("#surface-clear-placement")!;
+  const placementStatus = form.querySelector<HTMLElement>("#surface-placement-status")!;
   const status = form.querySelector<HTMLElement>("#surface-status")!;
   let scene = initial;
+  let savedPlacement: SceneVideoPlacement | undefined;
   let active: Preview | undefined;
   let pending: Preview | undefined;
 
@@ -61,8 +65,46 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
       if (label) label.hidden = !enabled;
     }
     apply.disabled = !engine || (onDevice && !device.options.length);
+    savePlacement.hidden = savePlacement.disabled = onDevice;
+    clearPlacement.hidden = clearPlacement.disabled = !savedPlacement;
   }
   mode.addEventListener("change", updateFields);
+
+  function readPlacement(): SceneVideoPlacement | undefined {
+    const kind = mode.value;
+    if (kind !== "floor" && kind !== "upright") return;
+    const [x, y, z, width, height, yaw] = inputs.map(field => field.valueAsNumber);
+    const placement: SceneVideoPlacement = { mode: kind, x, y: kind === "floor" ? 0 : y, z, width, height, yaw };
+    return validSceneVideoPlane(placement) ? placement : undefined;
+  }
+  const invalidPlacementMessage = "请检查场景位置和尺寸，竖放视频的底边不能低于地面。";
+  function restorePlacement(placement: SceneVideoPlacement | undefined) {
+    savedPlacement = placement;
+    placementStatus.textContent = placement ? "已恢复视频位置；重新选择本地视频即可预览。" : "";
+    if (placement) {
+      mode.value = placement.mode;
+      for (const [index, key] of (["x", "y", "z", "width", "height", "yaw"] as const).entries())
+        inputs[index].value = key === "y" && placement.mode === "floor"
+          ? inputs[index].defaultValue : String(placement[key]);
+    } else {
+      mode.value = device.options.length ? "device" : "floor";
+      for (const field of inputs) field.value = field.defaultValue;
+    }
+    updateFields();
+  }
+  savePlacement.addEventListener("click", () => {
+    const placement = readPlacement();
+    if (!placement) { placementStatus.textContent = invalidPlacementMessage; return; }
+    savedPlacement = placement;
+    placementStatus.textContent = "位置已记入当前草稿；导出后可重新读取。";
+    updateFields();
+  });
+  clearPlacement.addEventListener("click", () => {
+    savedPlacement = undefined;
+    placementStatus.textContent = "已从当前草稿移除视频位置。";
+    updateFields();
+    mode.focus();
+  });
 
   function setScene(next: SceneDocument, reset = false) {
     const screenChanged = scene.screenId !== next.screenId;
@@ -75,6 +117,7 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
     const boxes = next.devices.filter(item => "primitive" in item && item.primitive === "box");
     device.replaceChildren(...boxes.map(item => new Option(item.label, item.id)));
     if (availableBox(old)) device.value = old;
+    if (screenChanged || reset) restorePlacement(undefined);
     updateFields();
     if (!engine) status.textContent = "三维视口不可用，无法贴面。";
     else if (!boxes.length && !active && mode.value === "device") {
@@ -93,15 +136,12 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
     const targetFace = faces.find(item => item === face.value);
     const placementMode = mode.value;
     if (!engine || !source) return;
-    let placement: SceneVideoPlacement | undefined;
-    if (placementMode === "floor" || placementMode === "upright") {
-      const [x, y, z, width, height, yaw] = inputs.map(field => field.valueAsNumber);
-      placement = { mode: placementMode, x, y: placementMode === "floor" ? 0 : y, z, width, height, yaw };
-      if (!validSceneVideoPlane(placement)) {
-        status.textContent = "请检查场景位置和尺寸，竖放视频的底边不能低于地面。";
-        return;
-      }
-    } else if (!target || !targetFace) return;
+    const placement = readPlacement();
+    if (placementMode !== "device" && !placement) {
+      status.textContent = invalidPlacementMessage;
+      return;
+    }
+    if (placementMode === "device" && (!target || !targetFace)) return;
     if (!/\.(mp4|webm)$/i.test(source.name) || !source.size || source.size > maxBytes) {
       status.textContent = "请选择不超过 64 MiB 的 MP4 或 WebM 视频。";
       return;
@@ -138,5 +178,5 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
   stop.addEventListener("click", () => clear("已停止场景视频。"));
   const dispose = () => { clear("请选择本地视频。"); file.value = ""; };
   setScene(initial);
-  return { setScene, dispose };
+  return { setScene, dispose, restorePlacement, snapshotPlacement: () => savedPlacement };
 }

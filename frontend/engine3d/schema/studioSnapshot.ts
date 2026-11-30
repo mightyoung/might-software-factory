@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SceneVideoPlacementSchema, type SceneVideoPlacement } from "./sceneVideoPlacement.ts";
 import { MAX_FLOORPLAN_ID, validatePolygon, type FloorplanDraft } from "../core/floorplan.ts";
 import { SceneDocumentSchema, type SceneDocument } from "./scene.ts";
 
@@ -34,6 +35,7 @@ const schema = z.strictObject({
     zones: z.array(z.strictObject({ id, points: z.array(point).min(3).max(60) })).max(20),
   }),
   videoSurfaces: z.array(videoSurface).max(4).optional(),
+  sceneVideoPlacement: SceneVideoPlacementSchema.optional(),
 });
 type Snapshot = z.infer<typeof schema>;
 
@@ -89,7 +91,9 @@ export function parseStudioSnapshot(raw: string) {
 }
 
 export function serializeStudioSnapshot(scene: SceneDocument, floorplan: ReturnType<FloorplanDraft["snapshot"]>,
-  cameraTour: readonly TourPoint[] = [], hudWidgets?: readonly HudKey[], videoSurfaces?: readonly VideoSurface[]): string {
+  cameraTour: readonly TourPoint[] = [], hudWidgets?: readonly HudKey[], videoSurfaces?: readonly VideoSurface[],
+  sceneVideoPlacement?: SceneVideoPlacement): string {
   return validateSnapshot({ snapshotVersion: 1, scene, floorplan, ...(cameraTour.length ? { cameraTour } : {}),
-    ...(hudWidgets ? { hudWidgets } : {}), ...(videoSurfaces ? { videoSurfaces } : {}) }).canonical;
+    ...(hudWidgets ? { hudWidgets } : {}), ...(videoSurfaces ? { videoSurfaces } : {}),
+    ...(sceneVideoPlacement ? { sceneVideoPlacement } : {}) }).canonical;
 }

@@ -62,7 +62,7 @@ public final class StudioDraftDecoder {
     }
 
     private static Decoded validate(JsonNode input) {
-        fields(input, Set.of("cameraTour", "hudWidgets", "videoSurfaces"), "snapshotVersion", "scene", "floorplan");
+        fields(input, Set.of("cameraTour", "hudWidgets", "videoSurfaces", "sceneVideoPlacement"), "snapshotVersion", "scene", "floorplan");
         integer(input.get("snapshotVersion"), 1, 1);
         JsonNode scene = input.get("scene"), floor = input.get("floorplan");
         fields(scene, "schemaVersion", "screenId", "devices");
@@ -148,11 +148,42 @@ public final class StudioDraftDecoder {
             }
         }
 
+        if (input.has("sceneVideoPlacement"))
+            sceneVideoPlacement(input.get("sceneVideoPlacement"), canonical.putObject("sceneVideoPlacement"));
+
         var bytes = JSON.writeValueAsBytes(canonical);
         if (bytes.length > MAX_BYTES) throw invalid();
         var facts = new DraftFacts(screen, sha256(bytes), devices.size(), walls, zones);
         StudioPublicationPolicy.metrics(facts); // Same geometry rules as the eventual publication decision.
         return new Decoded(facts, bytes);
+    }
+
+    private static void sceneVideoPlacement(JsonNode value, ObjectNode target) {
+        fields(value, "mode", "x", "y", "z", "width", "height", "yaw");
+        String mode = choice(value.get("mode"), Set.of("floor", "upright"));
+        double x = placementCoordinate(value.get("x"), -10, 10);
+        double y = placementCoordinate(value.get("y"), 0, 10);
+        double z = placementCoordinate(value.get("z"), -10, 10);
+        double width = placementCoordinate(value.get("width"), 0.2, 20);
+        double height = placementCoordinate(value.get("height"), 0.2, 20);
+        double yaw = placementCoordinate(value.get("yaw"), -180, 180);
+        if ("floor".equals(mode) ? y != 0 : y < height / 2) throw invalid();
+        target.put("mode", mode).put("x", placementNumber(x)).put("y", placementNumber(y))
+                .put("z", placementNumber(z)).put("width", placementNumber(width))
+                .put("height", placementNumber(height)).put("yaw", placementNumber(yaw));
+    }
+
+    private static double placementCoordinate(JsonNode value, double min, double max) {
+        if (!value.isNumber()) throw invalid();
+        // Match validation of parsed JSON numbers in the browser for this field only.
+        double number = value.doubleValue();
+        if (!Double.isFinite(number) || number < min || number > max) throw invalid();
+        return number;
+    }
+
+    private static BigDecimal placementNumber(double number) {
+        var decimal = BigDecimal.valueOf(number).stripTrailingZeros();
+        return decimal.scale() < 0 ? decimal.setScale(0) : decimal;
     }
 
     private static Point point(JsonNode node, ArrayNode target) {
