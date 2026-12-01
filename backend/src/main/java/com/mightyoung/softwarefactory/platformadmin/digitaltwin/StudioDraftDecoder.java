@@ -45,7 +45,13 @@ public final class StudioDraftDecoder {
     public static final class Decoded {
         private final DraftFacts facts;
         private final byte[] bytes;
-        private Decoded(DraftFacts facts, byte[] bytes) { this.facts = facts; this.bytes = bytes; }
+        private final boolean hasSceneVideoPlacement;
+        private Decoded(DraftFacts facts, byte[] bytes, boolean hasSceneVideoPlacement) {
+            this.facts = facts;
+            this.bytes = bytes;
+            this.hasSceneVideoPlacement = hasSceneVideoPlacement;
+        }
+        boolean hasSceneVideoPlacement() { return hasSceneVideoPlacement; }
         public DraftFacts facts() { return facts; }
         public byte[] canonicalBytes() { return bytes.clone(); }
     }
@@ -155,7 +161,7 @@ public final class StudioDraftDecoder {
         if (bytes.length > MAX_BYTES) throw invalid();
         var facts = new DraftFacts(screen, sha256(bytes), devices.size(), walls, zones);
         StudioPublicationPolicy.metrics(facts); // Same geometry rules as the eventual publication decision.
-        return new Decoded(facts, bytes);
+        return new Decoded(facts, bytes, canonical.has("sceneVideoPlacement"));
     }
 
     private static void sceneVideoPlacement(JsonNode value, ObjectNode target) {

@@ -16,6 +16,7 @@ import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 /** Owns the read-only transaction for a published Player snapshot. No HTTP wiring. */
 public final class StudioPlayerReads {
@@ -35,6 +36,16 @@ public final class StudioPlayerReads {
     }
 
     public Optional<StudioPlayerPublication.Published> read(CapturedHumanRequest request, String screenKey, Long version) {
+        return inRead(request, screenKey, (target, proof) -> versions.read(request, proof, target, version));
+    }
+
+    // Dormant until the media-session boundary is wired. Never resolves "latest" or returns a locator.
+    Optional<String> readSceneVideoSource(CapturedHumanRequest request, String screenKey, long version) {
+        return inRead(request, screenKey, (target, proof) -> versions.sceneVideoSource(request, proof, target, version));
+    }
+
+    private <T> T inRead(CapturedHumanRequest request, String screenKey,
+                         BiFunction<StudioPublicationPolicy.Target, HumanSessionAuthorityTransaction.ReadBoundary, T> work) {
         if (TransactionSynchronizationManager.isActualTransactionActive()
                 || TransactionSynchronizationManager.isSynchronizationActive()
                 || TransactionSynchronizationManager.hasResource(source)) throw SessionSensitiveException.unavailable();
@@ -45,7 +56,7 @@ public final class StudioPlayerReads {
             return Objects.requireNonNull(transaction.execute(status -> {
                 bindTenant(tenant.toString());
                 // The existing same-connection proof rechecks RLS, isolation, read-only mode and current session.
-                return boundaries.withRead(request, proof -> versions.read(request, proof, target, version));
+                return boundaries.withRead(request, proof -> work.apply(target, proof));
             }));
         } catch (TransactionException failure) {
             throw SessionSensitiveException.unavailable();
