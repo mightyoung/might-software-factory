@@ -43,12 +43,17 @@ function QuickNavigation({ session, menu, onClose }: Pick<AppShellProps, "sessio
     pages.set(`${app.id}:${app.entryPath}`, { path: app.entryPath, label: app.name, appName: app.name });
   }
   if (menu.status === "ready") {
-    const visible = visibleMenuNodes(menu.menu.nodes, session);
-    for (const item of visible.flatMap(node => node.children ?? [node])) {
-      if (!item.path) continue;
-      const key = `${menu.menu.applicationId}:${item.path}`;
-      pages.set(key, { path: item.path, label: item.label, appName: pages.get(key)?.appName });
+    const appId = menu.menu.applicationId;
+    function collect(nodes: readonly MenuNode[]) {
+      for (const item of nodes) {
+        if (item.children) collect(item.children);
+        else if (item.path) {
+          const key = `${appId}:${item.path}`;
+          pages.set(key, { path: item.path, label: item.label, appName: pages.get(key)?.appName });
+        }
+      }
     }
+    collect(visibleMenuNodes(menu.menu.nodes, session));
   }
   const term = query.trim().toLocaleLowerCase();
   const results = [...pages].filter(([, { label, appName }]) =>
