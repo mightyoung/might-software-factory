@@ -28,7 +28,7 @@ const bridgeKey = process.env.MSF_STUDIO_STAGE_KEY;
 delete process.env.MSF_STUDIO_STAGE_ORIGIN;
 delete process.env.MSF_STUDIO_STAGE_KEY;
 const bridge = bridgeOrigin !== undefined || bridgeKey !== undefined;
-if (bridge && (!useZlm || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(bridgeOrigin ?? "") ||
+if (bridge && (!useGoWvp || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(bridgeOrigin ?? "") ||
     Number(bridgeOrigin.split(":").at(-1)) > 65535 || !/^[a-f0-9]{64}$/.test(bridgeKey ?? ""))) {
   console.error("Invalid Studio loopback bridge configuration");
   process.exit(2);

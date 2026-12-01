@@ -108,6 +108,8 @@ class StudioGatewayRevocationPostgresTest {
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         bridge.revoke = rollback -> {
             var manager = identity(MANAGER, 0);
+            assertTrue(Instant.now().plusSeconds(6).isBefore(bridge.viewers.get(A).deadline),
+                    "insufficient lease time to distinguish revocation from expiry");
             transaction.executeWithoutResult(status -> {
                 jdbc.queryForObject("select set_config('app.tenant_id',?,true)", String.class, TENANT.toString());
                 guard.forGlobalSecurityChange(List.of(TENANT));
@@ -296,14 +298,15 @@ class StudioGatewayRevocationPostgresTest {
             assertEquals(SOURCE, source);
             var reply = request(HttpRequest.newBuilder(offerTarget).header("Content-Type", "application/sdp")
                     .POST(HttpRequest.BodyPublishers.ofByteArray(viewer.offer)));
-            assertEquals(201, reply.statusCode());
             try (var body = reply.body()) {
+                assertEquals(201, reply.statusCode());
                 var resource = resource(reply.headers().firstValue("Location").orElseThrow());
                 assertFalse(viewers.values().stream().anyMatch(other -> other.resource.id().equals(resource.id())));
                 viewer.resource = resource;
                 viewer.answer = body.readNBytes(MAX_SDP + 1);
                 assertTrue(viewer.answer.length > 0 && viewer.answer.length <= MAX_SDP);
                 assertTrue(Instant.now().isBefore(deadline));
+                viewer.deadline = deadline;
                 return () -> close(viewer);
             } catch (IOException | RuntimeException | AssertionError failure) {
                 if (viewer.resource != null) close(viewer);
@@ -315,12 +318,14 @@ class StudioGatewayRevocationPostgresTest {
             if (viewer.deleteStatus != 0) return;
             int status = delete(viewer.resource.url());
             if (status != 200 && status != 404) throw new IllegalStateException("Gateway close unavailable");
+            viewer.closeThread = Thread.currentThread();
             viewer.deleteStatus = status;
         }
 
         private void confirmRemoved() {
             var a = viewers.get(A);
             assertEquals(200, a.deleteStatus, "commit must delete the actual A gateway resource");
+            assertSame(Thread.currentThread(), a.closeThread, "expiry sweep, not the commit, deleted A");
             assertEquals(404, delete(a.resource.url()), "A gateway resource still exists");
             assertEquals(0, viewers.get(B).deleteStatus, "B close was called");
         }
@@ -351,6 +356,8 @@ class StudioGatewayRevocationPostgresTest {
         final byte[] offer;
         byte[] answer;
         Resource resource;
+        Instant deadline;
+        Thread closeThread;
         volatile int deleteStatus;
         Viewer(byte[] offer) { this.offer = offer; }
     }
