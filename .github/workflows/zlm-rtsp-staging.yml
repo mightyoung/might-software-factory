@@ -70,11 +70,12 @@ jobs:
       - name: Decode two real streams and close only the selected viewer
         if: matrix.mode == 'zlm'
         run: node tools/rtsp-staging.mjs --zlm "$RUNNER_TEMP/msf-zlm-public.mp4"
-      - name: Verify an external viewer deadline without MSF or its replay worker
+      - name: Verify isolated viewer deadline recovery before and after expiry
         if: matrix.mode == 'gowvp'
-        env:
-          MSF_STAGE_VIEWER_DEADLINE: '1'
-        run: node tools/rtsp-staging.mjs --gowvp "$RUNNER_TEMP/msf-zlm-public.mp4"
+        run: |
+          for mode in restart-before restart-after; do
+            MSF_STAGE_VIEWER_DEADLINE="$mode" node tools/rtsp-staging.mjs --gowvp "$RUNNER_TEMP/msf-zlm-public.mp4"
+          done
       - uses: actions/setup-java@v4
         if: matrix.mode == 'gowvp'
         with:
