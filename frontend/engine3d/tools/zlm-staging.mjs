@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { gowvpConfig, gowvpImage } from "./gowvp-staging.mjs";
 
 export const zlmImage = "zlmediakit/zlmediakit@sha256:6a1189ea2af2df66af3519bb984a0f7c146dc9cdac2a51ade3d7347aa27cd685";
 const secretField = /^[A-Za-z0-9_.:+/=-]{1,128}$/;
@@ -24,8 +25,13 @@ export function zlmDeleteLocation(origin, location) {
   return { id, url: url.href };
 }
 
-export async function prepareZlm(scratch, secret) {
+export async function prepareZlm(scratch, secret, controlKey) {
   const config = join(scratch, "zlm.ini");
+  const withControl = controlKey !== undefined;
+  const controlConfig = join(scratch, "config.toml");
+  if (withControl) await writeFile(controlConfig, gowvpConfig({
+    controlKey, mediaKey: secret, password: randomBytes(16).toString("hex"),
+  }), { mode: 0o600 });
   const owner = randomBytes(16).toString("hex");
   const name = "msf-zlm-" + owner;
   const containerId = /^[0-9a-f]{64}$/;
@@ -60,7 +66,7 @@ port=0
 [protocol]
 enable_hls=0
 enable_mp4=0
-`, { mode: 0o444 });
+  `, { mode: withControl ? 0o644 : 0o444 });
   function docker(...args) {
     return execFileSync("docker", [dockerSocket, ...args], { encoding: "utf8", timeout: 4500,
       stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -73,14 +79,21 @@ enable_mp4=0
   }
   return {
     create() {
+      const launch = withControl ? ["-p", "127.0.0.1:18888:18888/tcp",
+        "--entrypoint", "/opt/media/bin/gowvp", gowvpImage, "-conf", "/opt/media/bin/configs"] :
+        ["--mount", "type=bind,src=" + config + ",dst=/run/msf-stage.ini,readonly",
+          "--entrypoint", "/opt/media/bin/MediaServer", zlmImage, "-c", "/run/msf-stage.ini"];
       const value = docker("create", "--name", name, "--label", "msf.staging-owner=" + owner,
         "--pull=never", "--platform=linux/amd64", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--memory=512m", "--pids-limit=96", "-p", "127.0.0.1:18889:18889/tcp",
         "-p", "127.0.0.1:18854:18854/tcp", "-p", "127.0.0.1:18890:18890/udp",
-        "--mount", "type=bind,src=" + config + ",dst=/run/msf-stage.ini,readonly",
-        "--entrypoint", "/opt/media/bin/MediaServer", zlmImage, "-c", "/run/msf-stage.ini");
+        ...launch);
       if (!containerId.test(value)) throw new Error("Invalid owned container ID");
       ownedId = value;
+      if (withControl) {
+        docker("cp", controlConfig, ownedId + ":/opt/media/bin/configs/config.toml");
+        docker("cp", config, ownedId + ":/opt/media/bin/configs/zlm.ini");
+      }
       return [dockerSocket, "start", "--attach", ownedId];
     },
     ready() {

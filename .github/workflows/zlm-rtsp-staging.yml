@@ -5,6 +5,7 @@ on:
       - .github/workflows/zlm-rtsp-staging.yml
       - frontend/engine3d/tools/rtsp-staging.mjs
       - frontend/engine3d/tools/zlm-staging*.mjs
+      - frontend/engine3d/tools/gowvp-staging*.mjs
       - frontend/engine3d/e2e/fixtures/staged-rtsp.html
       - frontend/engine3d/core/EngineKernel.ts
       - frontend/engine3d/core/scopedLiveVideo.ts
@@ -28,7 +29,7 @@ jobs:
           node-version: "22.22.2"
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify the server-owned viewer resource parser
-        run: node --test tools/zlm-staging.test.mjs
+        run: node --test tools/zlm-staging.test.mjs tools/gowvp-staging.test.mjs
       - name: Fetch pinned gateway and prepare the licensed public test clip
         shell: bash
         run: |
@@ -44,3 +45,9 @@ jobs:
             "$RUNNER_TEMP/msf-zlm-public.mp4"
       - name: Decode two real streams and close only the selected viewer
         run: node tools/rtsp-staging.mjs --zlm "$RUNNER_TEMP/msf-zlm-public.mp4"
+      - name: Verify GoWVP control-plane channel with its bundled media server
+        shell: bash
+        run: |
+          docker --host=unix:///var/run/docker.sock pull --platform=linux/amd64 \
+            gospace/gowvp@sha256:5426632ce744b7d5f57ea1b5384aa26e31f97e71b35a9346427a176eb3812d3c
+          node tools/rtsp-staging.mjs --gowvp "$RUNNER_TEMP/msf-zlm-public.mp4"

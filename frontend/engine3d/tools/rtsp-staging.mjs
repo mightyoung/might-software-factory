@@ -12,12 +12,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { prepareZlm, zlmDeleteLocation, zlmImage } from "./zlm-staging.mjs";
+import { channelId, controlOrigin, gowvpImage, selectedChannel, sourcePath } from "./gowvp-staging.mjs";
 
 const [binArg, clipArg, evidenceDir] = process.argv.slice(2);
-const useZlm = binArg === "--zlm";
+const useGoWvp = binArg === "--gowvp";
+const useZlm = binArg === "--zlm" || useGoWvp;
 if (process.argv.length < 4 || process.argv.length > 5 || (!useZlm && !isAbsolute(binArg)) || !isAbsolute(clipArg) ||
     (evidenceDir !== undefined && !isAbsolute(evidenceDir))) {
-  console.error("usage: node tools/rtsp-staging.mjs /absolute/mediamtx|--zlm /absolute/test-video.mp4 [/absolute/new-evidence-dir]");
+  console.error("usage: node tools/rtsp-staging.mjs /absolute/mediamtx|--zlm|--gowvp /absolute/test-video.mp4 [/absolute/new-evidence-dir]");
   process.exit(2);
 }
 const binary = useZlm ? null : await realpath(binArg), clip = await realpath(clipArg);
@@ -25,9 +27,10 @@ if (binary) assert.equal(execFileSync(binary, ["--version"], { encoding: "utf8",
 const media = "http://127.0.0.1:18889", api = "http://127.0.0.1:18897";
 const fixture = "http://127.0.0.1:18813";
 const path = "public-demo", version = "9007199254740993";
-const whep = media + (useZlm ? "/index/api/whep?app=live&stream=" + path : "/" + path + "/whep");
+let streamApp = "live", streamName = path;
 const scratch = await mkdtemp(join(tmpdir(), "msf-rtsp-stage-"));
-const publisher = randomBytes(18).toString("hex"), reader = randomBytes(18).toString("hex"), admin = randomBytes(18).toString("hex");
+const publisher = randomBytes(18).toString("hex"), reader = randomBytes(18).toString("hex"), admin = randomBytes(16).toString("hex");
+const controlKey = useGoWvp ? randomBytes(16).toString("hex") : undefined;
 const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString("base64");
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
@@ -72,6 +75,22 @@ const safeUUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const zlmRequest = (endpoint, params = {}) => request(media + "/index/api/" + endpoint, {
   method: "POST", body: new URLSearchParams({ secret: admin, ...params }),
 });
+async function controlCall(path, body, authorize = true) {
+  const headers = authorize ? { Authorization: "Bearer " + controlKey } : {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const r = await request(controlOrigin + path, { method: body === undefined ? "GET" : "POST", headers,
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  let payload;
+  try { payload = await r.json(); } catch { /* no valid API response */ }
+  return { status: r.status, data: r.ok ? payload?.data : undefined };
+}
+async function zlmIngest(app, stream) {
+  const r = await zlmRequest("getMediaList", { schema: "rtsp", app, stream });
+  if (!r.ok) return false;
+  const body = await r.json();
+  return body.code === 0 && Array.isArray(body.data) &&
+    body.data.some(row => row.schema === "rtsp" && row.app === app && row.stream === stream);
+}
 async function until(check, context) {
   const start = Date.now();
   while (Date.now() - start < 14000) {
@@ -106,7 +125,7 @@ async function visiblyChanged(page, before) {
   }, [before.toString("base64"), now.toString("base64")]);
 }
 async function requirePortsAvailable() {
-  for (const port of [18813, 18854, 18889, 18897]) {
+  for (const port of [18813, 18854, 18889, 18897, ...(useGoWvp ? [18888] : [])]) {
     const server = tcpServer();
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -125,7 +144,7 @@ try {
   active();
   stage = "owned gateway startup";
   if (useZlm) {
-    zlm = await prepareZlm(scratch, admin);
+    zlm = await prepareZlm(scratch, admin, controlKey);
     stage = "owned ZLMediaKit container creation";
     const args = zlm.create();
     active();
@@ -188,19 +207,42 @@ paths:
 
   child("ffmpeg", ["-nostdin", "-loglevel", "error", "-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-f", "mov", "-i", clip,
     "-map", "0:v:0", "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
-    useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
+    useGoWvp ? "rtsp://127.0.0.1:18854/" + sourcePath :
+      useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
+  let controlProof;
+  if (useGoWvp) {
+    await until(() => zlmIngest("source", path), "raw RTSP ingest");
+    stage = "GoWVP control plane";
+    let health;
+    await until(async () => {
+      try {
+        health = (await controlCall("/health", undefined, false)).data;
+        const { data } = await controlCall("/media_servers");
+        return !!health && Array.isArray(data?.items) && data.items.some(x => x.id === "local" && x.status === true);
+      } catch { return false; }
+    }, "GoWVP sees attached media server");
+    const noAuth = await controlCall("/channels", undefined, false);
+    assert.ok(!Array.isArray(noAuth.data?.items), "GoWVP management was readable without the test credential");
+    const created = (await controlCall("/channels", {
+      type: "RTSP", name: "MSF public staging", device_name: "MSF staging test fixture",
+      config: { source_url: "rtsp://127.0.0.1:18854/" + sourcePath, transport: 1 },
+    })).data;
+    assert.ok(channelId.test(created?.id ?? ""), "GoWVP did not create the synthetic channel");
+    const played = (await controlCall("/channels/" + created.id + "/play", {})).data;
+    const selected = selectedChannel(created, played);
+    streamApp = selected.app;
+    streamName = selected.stream;
+    controlProof = { selected, health, deniedStatus: noAuth.status };
+  }
   const ingest = async () => {
-    if (useZlm) {
-      const r = await zlmRequest("getMediaList", { schema: "rtsp", app: "live", stream: path });
-      if (!r.ok) return false;
-      const body = await r.json();
-      return body.code === 0 && Array.isArray(body.data) &&
-        body.data.some(row => row.schema === "rtsp" && row.app === "live" && row.stream === path);
-    }
+    if (useGoWvp) return (await zlmIngest("source", path)) && (await zlmIngest(streamApp, streamName));
+    if (useZlm) return zlmIngest(streamApp, streamName);
     const r = await brokerStatus("paths/get/" + path);
     return r.ok && (await r.json()).ready;
   };
-  await until(ingest, "RTSP ingest");
+  if (!useGoWvp) await until(ingest, "RTSP ingest");
+  const whep = media + (useZlm ? "/index/api/whep?" + new URLSearchParams({ app: streamApp, stream: streamName }) :
+    "/" + path + "/whep");
   stage = "live browsers";
   const root = fileURLToPath(new URL("../", import.meta.url));
   vite = await createServer({ configFile: false, root, cacheDir: join(scratch, "vite"),
@@ -296,7 +338,17 @@ paths:
   assert.ok(b1.frames - b0.frames >= 10, "other viewer stopped decoding");
   if (!useZlm) assert.equal((await brokerStatus(sessionPath(b.id))).status, 200, "other viewer session missing");
   assert.ok(await ingest(), "shared RTSP ingest stopped");
-  const report = { gateway: useZlm ? zlmImage : "MediaMTX v1.21.3", twoViews: ["floor", "upright"], candidateProtocol: "udp",
+  const control = {};
+  if (controlProof) {
+    const info = (await controlCall("/channels/" + controlProof.selected.id + "/media_info")).data;
+    assert.ok(info && info.app === streamApp && info.stream === streamName, "GoWVP did not see the live assigned channel");
+    control.gowvpChannelConfirmed = true;
+    control.anonymousControlStatus = controlProof.deniedStatus;
+    if (typeof controlProof.health.git_hash === "string" && /^[a-f0-9]{7,40}$/i.test(controlProof.health.git_hash))
+      control.gowvpBuild = controlProof.health.git_hash;
+  }
+  const report = { gateway: useGoWvp ? gowvpImage : useZlm ? zlmImage : "MediaMTX v1.21.3", ...control,
+    twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
     removedMs, observationMs: Date.now() - clock, revokeStatus: kick.status, retryStatus: denied,
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
