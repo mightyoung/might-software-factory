@@ -431,7 +431,7 @@ paths:
     assert.equal(status, 403);
     return status;
   };
-  let denied, ackStatus, postAckBDelta;
+  let denied, ackStatus, postAckA, postAckB;
   if (!bridge) denied = await retryA();
   if (bridge) stage = "Studio playback before durable acknowledgment";
   await sleep(1800, undefined, { signal: cancelled.signal }); // Drain already delivered frames.
@@ -450,12 +450,14 @@ paths:
     ackStatus = (await bridgePost("/stage/ack")).status;
     assert.equal(ackStatus, 204, "Studio replacement process did not confirm durable acknowledgment");
     denied = await retryA();
-    const before = await stats(b.page);
+    const [beforeA, beforeB] = await Promise.all([stats(a.page), stats(b.page)]);
     await sleep(2200, undefined, { signal: cancelled.signal });
-    const after = await stats(b.page);
-    assert.ok(before.sampled && after.sampled, "post-ack B counters unavailable");
-    postAckBDelta = after.frames - before.frames;
-    assert.ok(postAckBDelta >= 10, "durable acknowledgment interrupted the other viewer");
+    const [afterA, afterB] = await Promise.all([stats(a.page), stats(b.page)]);
+    assert.ok([beforeA, beforeB, afterA, afterB].every(view => view.sampled), "post-ack counters unavailable");
+    postAckA = afterA.frames - beforeA.frames;
+    postAckB = afterB.frames - beforeB.frames;
+    assert.equal(postAckA, 0, "the revoked browser resumed decoding after acknowledgment");
+    assert.ok(postAckB >= 10, "durable acknowledgment interrupted the other viewer");
     assert.ok(await ingest(), "durable acknowledgment interrupted shared RTSP ingest");
   }
   const control = {};
@@ -474,7 +476,7 @@ paths:
     twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
     removedMs, observationMs: Date.now() - clock, revokeStatus, retryStatus: denied,
-    ...(bridge ? { backendGrantTransaction: true, replayProcessReplaced: true, ackLossRecovered: true, ackStatus, rollbackDeltas, pendingDeltas, postAckBDelta } : {}),
+    ...(bridge ? { backendGrantTransaction: true, replayProcessReplaced: true, ackLossRecovered: true, ackStatus, rollbackDeltas, pendingDeltas, postAckDeltas: { a: postAckA, b: postAckB } } : {}),
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
     bDelta: b1.frames - b0.frames, ingestReady: true };
   if (pairedScreens) {
