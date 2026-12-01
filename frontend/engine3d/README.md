@@ -31,6 +31,17 @@ Studio 草稿 v1 可离线导入/导出小型 JSON，包含当前设备与已闭
 
 独立场景平面的联机播放生命周期由浏览器隔离夹具验证：固定发布版本，切版取消旧请求，迟到的旧媒体不覆盖新画面，结束或撤权只清理对应会话。夹具使用本地合成视频帧并复用实际三维平面；不会随生产包发布，也没有为正式 Player 启用联机视频。服务器生命周期用每观看者独立的测试会话验证，真实网关、会话到期和权限事件的运行时接线仍需单独验收。
 
+#### 可选验收：RTSP 实流与单观看者终止
+
+只在隔离测试机运行，不需摄像头，不使用外部媒体地址，不启动正式 Player 接口。准备 MediaMTX **v1.21.3**、FFmpeg、Chrome 和合法公开或自制的本机 H.264 Baseline、yuv420p、无音轨 MP4；如果素材需要转码，可用 `ffmpeg -i input.webm -an -vf scale=426:-2 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -g 24 demo.mp4`。本次验收素材为 Blender Foundation 的 [Big Buck Bunny Trailer](https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_Trailer_400p.ogv)，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)，转码、无声；素材和截图均不入仓。
+
+```sh
+node tools/rtsp-staging.mjs /absolute/mediamtx /absolute/demo.mp4
+# 可选第三参数 /absolute/new-evidence-dir，保存两张三维画布截图及计数。
+```
+
+占用本机 18813、18854、18889、18890/UDP、18897，均绑定回环；端口被占用时失败，不接管已有服务。Playwright 的测试信令转发向网关分配两个独立 WebRTC 会话，让同一个 RTSP 源分别显示在地面及竖放平面。确认 ICE 已选择、两个浏览器均解码且三维画布像素改变后，由服务端只终止 A，不给浏览器发关闭指令。断言 A 的网关会话消失、测试路由拒绝 A 新建的 SDP 请求、A 的解码计数停止增加（缺失采样只能用已关闭的连接作证）、B 继续出帧且共享摄取仍就绪。该断言验证 MediaMTX 的真实单会话控制，不代表 GoWVP / ZLMediaKit 已接入、生产应用撤权事件已送达或跨主机可用。不要将网关控制接口开放给浏览器。
+
 参数化组件库仅用于当前页面内的版本编辑和二维顶面预览；可按具体版本插入合成场景。组件库及版本绑定仅在当前页面内存；本地场景文件保留已放置设备的参数值，不保留组件版本绑定，也不会保存到后台。
 
 离线 Player 设备巡检需手动启动，没有自定义机位时按快照设备顺序前 20 项逐个聚焦（每项 3 秒）；手动选设备、暂停或页面隐藏都会清理定时器。不支持样条动画或跨屏编排。
