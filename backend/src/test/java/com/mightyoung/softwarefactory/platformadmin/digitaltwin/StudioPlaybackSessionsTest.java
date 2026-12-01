@@ -12,6 +12,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -127,8 +132,8 @@ class StudioPlaybackSessionsTest {
     }
 
     @Test void rejectedInFlightPeerRemainsTrackedWhenFirstCleanupFails() {
-        var calls = new java.util.concurrent.atomic.AtomicInteger();
-        var policy = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var calls = new AtomicInteger();
+        var policy = new AtomicBoolean(true);
         var lifecycle = new StudioPlaybackSessions(
                 (request, screen, version) -> policy.get() ? Optional.of(ONE) : Optional.empty(),
                 (tenant, source, deadline) -> {
@@ -141,6 +146,39 @@ class StudioPlaybackSessionsTest {
         assertEquals(1, calls.get());
         assertTrue(lifecycle.expire());
         assertEquals(2, calls.get());
+    }
+
+    @Test void concurrentSweepDoesNotClaimAnInFlightCloseSucceeded() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var attempts = new AtomicInteger();
+        var lifecycle = new StudioPlaybackSessions((request, screen, version) -> Optional.of(ONE),
+                (tenant, source, deadline) -> () -> {
+                    if (attempts.incrementAndGet() != 1) return;
+                    entered.countDown();
+                    try {
+                        assertTrue(release.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(failure);
+                    }
+                    throw new IllegalStateException("temporary gateway failure");
+                }, Clock.fixed(NOW, ZoneOffset.UTC));
+        var lease = lifecycle.open(a, SCREEN, 1).orElseThrow();
+        try (var workers = Executors.newSingleThreadExecutor()) {
+            var revocation = workers.submit(() -> lifecycle.sourceGrantRevoked(TENANT, A, ONE, 1));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertFalse(lifecycle.expire());
+                assertThrows(SessionSensitiveException.class, lease::close);
+                assertEquals(1, attempts.get());
+            } finally {
+                release.countDown();
+            }
+            revocation.get(5, TimeUnit.SECONDS);
+        }
+        assertTrue(lifecycle.expire());
+        assertEquals(2, attempts.get());
     }
 
     private static CapturedHumanRequest request(UUID tenant, UUID member) {

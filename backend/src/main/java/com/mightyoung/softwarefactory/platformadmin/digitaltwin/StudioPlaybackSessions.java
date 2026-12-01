@@ -124,21 +124,23 @@ final class StudioPlaybackSessions {
             for (var lease : leases) {
                 if (!matches.test(lease)) continue;
                 lease.cancelled = true;
-                if (lease.peer != null && !lease.closing) {
-                    lease.closing = true;
-                    pending.add(lease);
-                }
+                pending.add(lease);
             }
         }
-        boolean allClosed = true;
         for (var lease : pending) {
+            Peer peer;
+            synchronized (leases) {
+                if (lease.peer == null || lease.closing) continue;
+                lease.closing = true;
+                peer = lease.peer;
+            }
             boolean closed = false;
             try {
                 // Do not hold the lifecycle lock across gateway I/O.
-                lease.peer.close();
+                peer.close();
                 closed = true;
             } catch (RuntimeException failure) {
-                allClosed = false; // Keep the exact handle and its capacity slot for retry.
+                // Keep the exact handle and its capacity slot for retry.
             } finally {
                 synchronized (leases) {
                     lease.closing = false;
@@ -149,7 +151,10 @@ final class StudioPlaybackSessions {
                 }
             }
         }
-        return allClosed;
+        synchronized (leases) {
+            // Pending broker allocations and concurrent closes are not yet confirmed stopped.
+            return pending.stream().noneMatch(leases::contains);
+        }
     }
 
     final class Lease implements AutoCloseable {
