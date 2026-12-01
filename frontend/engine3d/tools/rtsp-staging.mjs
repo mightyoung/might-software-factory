@@ -1,6 +1,6 @@
 /** Opt-in loopback acceptance; no live cameras, deploy changes, or network downloads. */
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -12,12 +12,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { prepareZlm, zlmDeleteLocation, zlmImage } from "./zlm-staging.mjs";
+import { channelId, controlOrigin, controlResponse, gowvpImage, selectedChannel, sourcePath } from "./gowvp-staging.mjs";
 
 const [binArg, clipArg, evidenceDir] = process.argv.slice(2);
-const useZlm = binArg === "--zlm";
+const useGoWvp = binArg === "--gowvp";
+const useZlm = binArg === "--zlm" || useGoWvp;
 if (process.argv.length < 4 || process.argv.length > 5 || (!useZlm && !isAbsolute(binArg)) || !isAbsolute(clipArg) ||
     (evidenceDir !== undefined && !isAbsolute(evidenceDir))) {
-  console.error("usage: node tools/rtsp-staging.mjs /absolute/mediamtx|--zlm /absolute/test-video.mp4 [/absolute/new-evidence-dir]");
+  console.error("usage: node tools/rtsp-staging.mjs /absolute/mediamtx|--zlm|--gowvp /absolute/test-video.mp4 [/absolute/new-evidence-dir]");
   process.exit(2);
 }
 const binary = useZlm ? null : await realpath(binArg), clip = await realpath(clipArg);
@@ -25,14 +27,15 @@ if (binary) assert.equal(execFileSync(binary, ["--version"], { encoding: "utf8",
 const media = "http://127.0.0.1:18889", api = "http://127.0.0.1:18897";
 const fixture = "http://127.0.0.1:18813";
 const path = "public-demo", version = "9007199254740993";
-const whep = media + (useZlm ? "/index/api/whep?app=live&stream=" + path : "/" + path + "/whep");
+let streamApp = "live", streamName = path;
 const scratch = await mkdtemp(join(tmpdir(), "msf-rtsp-stage-"));
-const publisher = randomBytes(18).toString("hex"), reader = randomBytes(18).toString("hex"), admin = randomBytes(18).toString("hex");
+const publisher = randomBytes(18).toString("hex"), reader = randomBytes(18).toString("hex"), admin = randomBytes(16).toString("hex");
+const controlKey = useGoWvp ? randomBytes(16).toString("hex") : undefined;
 const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString("base64");
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome, zlm, startupProbe;
+let vite, chrome, zlm, startupProbe, controlProbe, viewerProbe, hookProbe, pullProbe, selectedId;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -72,9 +75,25 @@ const safeUUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const zlmRequest = (endpoint, params = {}) => request(media + "/index/api/" + endpoint, {
   method: "POST", body: new URLSearchParams({ secret: admin, ...params }),
 });
-async function until(check, context) {
+async function controlCall(path, body, authorize = true) {
+  const headers = authorize ? { Authorization: "Bearer " + controlKey } : {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const r = await request(controlOrigin + path, { method: body === undefined ? "GET" : "POST", headers,
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  let payload;
+  try { payload = await r.json(); } catch { /* no valid API response */ }
+  return controlResponse(r.status, payload);
+}
+async function zlmIngest(app, stream) {
+  const r = await zlmRequest("getMediaList", { schema: "rtsp", app, stream });
+  if (!r.ok) return false;
+  const body = await r.json();
+  return body.code === 0 && Array.isArray(body.data) &&
+    body.data.some(row => row.schema === "rtsp" && row.app === app && row.stream === stream);
+}
+async function until(check, context, timeout = 14000) {
   const start = Date.now();
-  while (Date.now() - start < 14000) {
+  while (Date.now() - start < timeout) {
     active();
     if (await check()) return Date.now() - start;
     await sleep(150, undefined, { signal: cancelled.signal });
@@ -106,7 +125,7 @@ async function visiblyChanged(page, before) {
   }, [before.toString("base64"), now.toString("base64")]);
 }
 async function requirePortsAvailable() {
-  for (const port of [18813, 18854, 18889, 18897]) {
+  for (const port of [18813, 18854, 18889, 18897, ...(useGoWvp ? [18888] : [])]) {
     const server = tcpServer();
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -125,7 +144,7 @@ try {
   active();
   stage = "owned gateway startup";
   if (useZlm) {
-    zlm = await prepareZlm(scratch, admin);
+    zlm = await prepareZlm(scratch, admin, controlKey);
     stage = "owned ZLMediaKit container creation";
     const args = zlm.create();
     active();
@@ -184,35 +203,97 @@ paths:
       return false;
     }
   }, "gateway startup");
+  let health, controlProof;
+  if (useGoWvp) {
+    stage = "GoWVP control plane";
+    await until(async () => {
+      try {
+        const h = await controlCall("/health", undefined, false);
+        health = h.data;
+        const v = await controlCall("/media_servers");
+        const items = Array.isArray(v.data?.items) ? v.data.items : [];
+        controlProbe = { healthStatus: h.status, healthData: !!health, mediaStatus: v.status,
+          mediaReason: v.reason, mediaCount: items.length,
+          localListed: items.some(x => x.id === "local"), localOnline: items.some(x => x.id === "local" && x.status === true) };
+        return controlProbe.healthData && controlProbe.localOnline;
+      } catch (failure) {
+        controlProbe = { transport: failure?.name === "TypeError" ? "disconnected" : "unavailable" };
+        return false;
+      }
+    }, "GoWVP sees attached media server", 36000);
+    stage = "GoWVP callback configuration";
+    await until(async () => {
+      const response = await zlmRequest("getServerConfig");
+      const out = await response.json();
+      const row = out.code === 0 ? out.data?.[0] : undefined;
+      const route = row?.["hook.on_stream_not_found"];
+      let internalRoute = false;
+      try {
+        const url = new URL(route);
+        internalRoute = url.origin === "http://127.0.0.1:15123" &&
+          url.pathname === "/webhook/on_stream_not_found" && !url.username && !url.password;
+      } catch { /* setting is missing or invalid */ }
+      hookProbe = { enabled: String(row?.["hook.enable"]) === "1", internalRoute };
+      return hookProbe.enabled && hookProbe.internalRoute;
+    }, "GoWVP's internal pull callback appears on ZLMediaKit");
+  }
+  // GoWVP configures its bundled ZLM at startup. Begin publishing after its
+  // control plane has reported the owned media server, not during that handoff.
   stage = "RTSP ingest";
-
   child("ffmpeg", ["-nostdin", "-loglevel", "error", "-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-f", "mov", "-i", clip,
     "-map", "0:v:0", "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
-    useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
-  const ingest = async () => {
-    if (useZlm) {
-      const r = await zlmRequest("getMediaList", { schema: "rtsp", app: "live", stream: path });
-      if (!r.ok) return false;
-      const body = await r.json();
-      return body.code === 0 && Array.isArray(body.data) &&
-        body.data.some(row => row.schema === "rtsp" && row.app === "live" && row.stream === path);
+    useGoWvp ? "rtsp://127.0.0.1:18854/" + sourcePath :
+      useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
+  if (useGoWvp) {
+    await until(() => zlmIngest("source", path), "raw RTSP ingest");
+    stage = "GoWVP channel binding";
+    const created = (await controlCall("/channels", {
+      type: "RTSP", name: "MSF public staging", device_name: "MSF staging test fixture",
+      config: { source_url: "rtsp://127.0.0.1:18854/" + sourcePath,
+        transport: 0, enabled: true, timeout_s: 5, enabled_audio: false },
+    })).data;
+    assert.ok(channelId.test(created?.id ?? ""), "GoWVP did not create the synthetic channel");
+    const played = (await controlCall("/channels/" + created.id + "/play", {})).data;
+    const selected = selectedChannel(created, played);
+    selectedId = selected.id;
+    streamApp = selected.app;
+    streamName = selected.stream;
+    controlProof = { selected, health };
+    stage = "GoWVP pull channel";
+    // A real RTSP probe of the selected channel triggers GoWVP's on-demand pull
+    // before starting the two independently measured WebRTC viewers.
+    if (!await zlmIngest(streamApp, streamName)) {
+      const probe = spawnSync("ffprobe", ["-v", "error", "-rtsp_transport", "tcp", "-timeout", "7000000",
+        "rtsp://127.0.0.1:18854/" + streamApp + "/" + streamName],
+      { encoding: "utf8", timeout: 12000, maxBuffer: 65536 });
+      pullProbe = { exit: probe.status, timedOut: probe.error?.code === "ETIMEDOUT",
+        notFound: /404|not found/i.test(probe.stderr ?? ""),
+        unauthorized: /401|403|unauthorized/i.test(probe.stderr ?? ""),
+        disconnected: /connection refused|broken pipe|reset by peer/i.test(probe.stderr ?? "") };
     }
+    await until(() => zlmIngest(streamApp, streamName), "GoWVP pull is registered");
+  }
+  const ingest = async () => {
+    if (useGoWvp) return (await zlmIngest("source", path)) && (await zlmIngest(streamApp, streamName));
+    if (useZlm) return zlmIngest(streamApp, streamName);
     const r = await brokerStatus("paths/get/" + path);
     return r.ok && (await r.json()).ready;
   };
-  await until(ingest, "RTSP ingest");
+  if (!useGoWvp) await until(ingest, "RTSP ingest");
+  const whep = media + (useZlm ? "/index/api/whep?" + new URLSearchParams({ app: streamApp, stream: streamName }) :
+    "/" + path + "/whep");
   stage = "live browsers";
   const root = fileURLToPath(new URL("../", import.meta.url));
   vite = await createServer({ configFile: false, root, cacheDir: join(scratch, "vite"),
     server: { host: "127.0.0.1", port: 18813, strictPort: true, hmr: false } });
   await vite.listen();
   stage = "Chrome launch";
-  chrome = await chromium.launch({ channel: "chrome", timeout: 10000, args: ["--use-gl=angle", "--use-angle=swiftshader",
+  chrome = await chromium.launch({ channel: "chrome", timeout: 25000, args: ["--use-gl=angle", "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader", "--autoplay-policy=no-user-gesture-required"] });
   active();
   async function viewer(mode) {
     const page = await chrome.newPage({ viewport: { width: 685, height: 480 } });
-    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false };
+    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false, whepStatus: null };
     await page.route("**/*", async route => {
       const u = new URL(route.request().url());
       if (u.origin !== fixture) { await route.abort(); return; }
@@ -228,6 +309,7 @@ paths:
         const headers = { "Content-Type": "application/sdp" };
         if (!useZlm) headers.Authorization = basic("testreader", reader);
         const response = await request(whep, { method: "POST", body, headers });
+        viewer.whepStatus = response.status;
         if (response.status !== 201) { await route.fulfill({ status: 502 }); return; }
         if (useZlm) {
           const resource = zlmDeleteLocation(media, response.headers.get("Location"));
@@ -257,6 +339,11 @@ paths:
   stage = "dual decode";
   const bothMs = await until(async () => {
     const [x, y] = await Promise.all([stats(a.page), stats(b.page)]);
+    viewerProbe = [a, b].map((v, index) => ({
+      whepStatus: v.whepStatus, returnedDistinctResource: !!v.id,
+      frames: (index ? y : x).frames, udp: (index ? y : x).ice === "udp",
+      playing: (index ? y : x).state === "playing",
+    }));
     return a.id && b.id && a.id !== b.id && [x, y].every(z => z.frames > 10 && z.ice === "udp" && z.state === "playing");
   }, "two independently decoded live streams");
   // Chrome can suspend drawing in a background tab even while its WebRTC receiver decodes.
@@ -296,7 +383,20 @@ paths:
   assert.ok(b1.frames - b0.frames >= 10, "other viewer stopped decoding");
   if (!useZlm) assert.equal((await brokerStatus(sessionPath(b.id))).status, 200, "other viewer session missing");
   assert.ok(await ingest(), "shared RTSP ingest stopped");
-  const report = { gateway: useZlm ? zlmImage : "MediaMTX v1.21.3", twoViews: ["floor", "upright"], candidateProtocol: "udp",
+  const control = {};
+  if (controlProof) {
+    const infoPath = "/channels/" + controlProof.selected.id + "/media_info";
+    const info = (await controlCall(infoPath)).data;
+    assert.ok(info && info.app === streamApp && info.stream === streamName, "GoWVP did not see the live assigned channel");
+    const anonymous = await controlCall(infoPath, undefined, false);
+    assert.ok([401, 403].includes(anonymous.status), "GoWVP did not explicitly reject anonymous channel access");
+    control.gowvpChannelConfirmed = true;
+    control.anonymousControlStatus = anonymous.status;
+    if (typeof controlProof.health.git_hash === "string" && /^[a-f0-9]{7,40}$/i.test(controlProof.health.git_hash))
+      control.gowvpBuild = controlProof.health.git_hash;
+  }
+  const report = { gateway: useGoWvp ? gowvpImage : useZlm ? zlmImage : "MediaMTX v1.21.3", ...control,
+    twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
     removedMs, observationMs: Date.now() - clock, revokeStatus: kick.status, retryStatus: denied,
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
@@ -316,6 +416,18 @@ paths:
   if (zlm && (stage === "owned gateway startup" || stage === "owned ZLMediaKit container creation")) {
     console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
   }
+  if (useGoWvp && stage === "GoWVP control plane") console.error(JSON.stringify({ controlProbe, ...await zlm.diagnostics() }));
+  if (useGoWvp && stage === "GoWVP callback configuration") console.error(JSON.stringify({ hookProbe, ...await zlm.diagnostics() }));
+  if (useGoWvp && stage === "GoWVP pull channel") {
+    try {
+      const rows = (await controlCall("/channels")).data?.items;
+      const row = Array.isArray(rows) ? rows.find(x => x.id === selectedId) : null;
+      console.error(JSON.stringify({ pullProbe, channelListed: !!row, channelOnline: row?.is_online === true,
+        channelHasSource: row?.config?.source_url === "rtsp://127.0.0.1:18854/" + sourcePath,
+        channelHasRelay: !!row?.config?.stream_key, upstreamStillOnline: await zlmIngest("source", path) }));
+    } catch { console.error(JSON.stringify({ pullProbe, controlDiagnosticUnavailable: true })); }
+  }
+  if (useGoWvp && stage === "dual decode") console.error(JSON.stringify({ viewerProbe }));
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
   await chrome?.close().catch(() => {});
