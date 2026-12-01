@@ -31,6 +31,7 @@ apiDebug=0
 secret=${secret}
 [general]
 enableVhost=0
+listen_ip=0.0.0.0
 [hook]
 enable=0
 [http]
@@ -77,6 +78,18 @@ enable_mp4=0
       const owned = await id();
       if (!owned) return false;
       try { return docker("inspect", "--format", "{{.State.Running}}", owned) === "true"; } catch { return false; }
+    },
+    async diagnostics() {
+      try {
+        const owned = await id();
+        if (!owned) return { owned: false };
+        const log = docker("logs", "--tail", "60", owned);
+        return { owned: true, running: docker("inspect", "--format", "{{.State.Running}}", owned) === "true",
+          reportsHttp: /TCP (?:server )?listening on.*18889/i.test(log),
+          reportsRtsp: /TCP (?:server )?listening on.*18854/i.test(log),
+          reportsPermission: /permission denied|read.only file system/i.test(log),
+          reportsBindFailure: /address in use|failed to bind/i.test(log) };
+      } catch { return { transportDiagnosticsAvailable: false }; }
     },
     async cleanup() {
       const owned = await id();

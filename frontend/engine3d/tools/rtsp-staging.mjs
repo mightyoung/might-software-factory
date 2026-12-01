@@ -32,7 +32,7 @@ const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome, zlm;
+let vite, chrome, zlm, startupProbe;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -79,7 +79,7 @@ async function until(check, context) {
     if (await check()) return Date.now() - start;
     await sleep(150, undefined, { signal: cancelled.signal });
   }
-  throw new Error(context + " timed out");
+  assert.fail(context + " timed out");
 }
 const canvas = page => page.locator("#rtsp-scene");
 const stats = page => page.evaluate(() => window.rtspFixture.stats());
@@ -171,9 +171,17 @@ paths:
     try {
       if (!useZlm) return (await brokerStatus("paths/list")).ok;
       const response = await zlmRequest("getMediaList");
-      return response.ok && (await response.json()).code === 0;
-    } catch { return false; }
+      startupProbe = { http: response.status };
+      const body = await response.json();
+      if (Number.isInteger(body.code)) startupProbe.api = body.code;
+      return response.ok && body.code === 0;
+    } catch (failure) {
+      startupProbe ??= { transport: failure?.name === "TypeError" ? "disconnected" : "unavailable" };
+      return false;
+    }
   }, "gateway startup");
+  stage = "RTSP ingest";
+
   child("ffmpeg", ["-nostdin", "-loglevel", "error", "-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-f", "mov", "-i", clip,
     "-map", "0:v:0", "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
     useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
@@ -200,7 +208,7 @@ paths:
   active();
   async function viewer(mode) {
     const page = await chrome.newPage({ viewport: { width: 685, height: 480 } });
-    const viewer = { page, allowed: true, id: null, deleteUrl: null };
+    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false };
     await page.route("**/*", async route => {
       const u = new URL(route.request().url());
       if (u.origin !== fixture) { await route.abort(); return; }
@@ -210,7 +218,8 @@ paths:
       }
       if (!viewer.allowed) { await route.fulfill({ status: 403 }); return; }
       const body = route.request().postData();
-      if (!body || body.length > 65536 || viewer.id) { await route.fulfill({ status: 400 }); return; }
+      if (!body || body.length > 65536 || viewer.id || viewer.opening) { await route.fulfill({ status: 400 }); return; }
+      viewer.opening = true;
       try {
         const headers = { "Content-Type": "application/sdp" };
         if (!useZlm) headers.Authorization = basic("testreader", reader);
@@ -227,6 +236,7 @@ paths:
         }
         await route.fulfill({ status: 201, contentType: "application/sdp", body: await response.text() });
       } catch { await route.fulfill({ status: 502 }); }
+      finally { viewer.opening = false; }
     });
     await page.goto(fixture + "/e2e/fixtures/staged-rtsp.html", { waitUntil: "domcontentloaded", timeout: 10000 });
     await page.waitForFunction(() => document.querySelector("canvas")?.dataset.engine === "ready" && !!window.rtspFixture,
@@ -286,6 +296,7 @@ paths:
 } catch (failure) {
   // No SDP, session IDs, authentication data or absolute file paths in the receipt.
   console.error("RTSP staging failed at " + stage + (failure instanceof assert.AssertionError ? ": " + failure.message : " (" + (failure?.name ?? "unknown") + (failure?.code === "ENOSPC" ? " ENOSPC" : "") + ")"));
+  if (zlm && stage === "owned gateway startup") console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
   await chrome?.close().catch(() => {});

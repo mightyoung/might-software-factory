@@ -6,6 +6,10 @@ on:
       - frontend/engine3d/tools/rtsp-staging.mjs
       - frontend/engine3d/tools/zlm-staging*.mjs
       - frontend/engine3d/e2e/fixtures/staged-rtsp.html
+      - frontend/engine3d/core/EngineKernel.ts
+      - frontend/engine3d/core/scopedLiveVideo.ts
+      - frontend/engine3d/package.json
+      - frontend/engine3d/package-lock.json
 permissions:
   contents: read
 jobs:
