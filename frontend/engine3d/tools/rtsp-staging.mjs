@@ -203,17 +203,9 @@ paths:
       return false;
     }
   }, "gateway startup");
-  stage = "RTSP ingest";
-
-  child("ffmpeg", ["-nostdin", "-loglevel", "error", "-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-f", "mov", "-i", clip,
-    "-map", "0:v:0", "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
-    useGoWvp ? "rtsp://127.0.0.1:18854/" + sourcePath :
-      useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
-  let controlProof;
+  let health, controlProof;
   if (useGoWvp) {
-    await until(() => zlmIngest("source", path), "raw RTSP ingest");
     stage = "GoWVP control plane";
-    let health;
     await until(async () => {
       try {
         health = (await controlCall("/health", undefined, false)).data;
@@ -221,6 +213,17 @@ paths:
         return !!health && Array.isArray(data?.items) && data.items.some(x => x.id === "local" && x.status === true);
       } catch { return false; }
     }, "GoWVP sees attached media server");
+  }
+  // GoWVP configures its bundled ZLM at startup. Begin publishing after its
+  // control plane has reported the owned media server, not during that handoff.
+  stage = "RTSP ingest";
+  child("ffmpeg", ["-nostdin", "-loglevel", "error", "-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-f", "mov", "-i", clip,
+    "-map", "0:v:0", "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
+    useGoWvp ? "rtsp://127.0.0.1:18854/" + sourcePath :
+      useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
+  if (useGoWvp) {
+    await until(() => zlmIngest("source", path), "raw RTSP ingest");
+    stage = "GoWVP channel binding";
     const created = (await controlCall("/channels", {
       type: "RTSP", name: "MSF public staging", device_name: "MSF staging test fixture",
       config: { source_url: "rtsp://127.0.0.1:18854/" + sourcePath, transport: 1 },

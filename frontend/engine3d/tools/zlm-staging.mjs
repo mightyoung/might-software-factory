@@ -44,6 +44,7 @@ secret=${secret}
 [general]
 enableVhost=0
 listen_ip=0.0.0.0
+streamNoneReaderDelayMS=120000
 [hook]
 enable=0
 [http]
