@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Loopback RTSP staging fixture</title>
+<canvas id="rtsp-scene" style="display:block;width:640px;height:440px"></canvas>
+<script type="module">
+import { createScopedLiveVideo } from "../../core/scopedLiveVideo.ts";
+import { mountEngine } from "../../core/EngineKernel.ts";
+
+const canvas = document.querySelector("#rtsp-scene");
+const scene = { schemaVersion: 1, screenId: "public-demo", devices: [] };
+const engine = mountEngine(canvas, scene, state => { canvas.dataset.engine = state; },
+  undefined, { sceneMode: "player-readonly" });
+let currentPeer;
+let observedFrames = 0, protocol = "";
+async function gather(peer, signal) {
+  if (peer.iceGatheringState === "complete") return;
+  await new Promise((resolve, reject) => {
+    const handler = () => { if (peer.iceGatheringState === "complete") done(); };
+    const aborted = () => done(signal.reason);
+    const timer = setTimeout(() => done(new Error("ICE timeout")), 4500);
+    function done(failure) {
+      clearTimeout(timer);
+      peer.removeEventListener("icegatheringstatechange", handler);
+      signal.removeEventListener("abort", aborted);
+      if (failure) reject(failure);
+      else resolve();
+    }
+    peer.addEventListener("icegatheringstatechange", handler);
+    signal.addEventListener("abort", aborted, { once: true });
+    if (signal.aborted) aborted();
+    else handler();
+  });
+}
+const playback = createScopedLiveVideo({
+  async open(scope, signal) {
+    const peer = new RTCPeerConnection({ iceServers: [] });
+    const stream = new MediaStream(), terminal = new AbortController();
+    let complete = false;
+    const close = () => { peer.close(); for (const track of stream.getTracks()) track.stop(); };
+    try {
+      currentPeer = peer;
+      peer.addTransceiver("video", { direction: "recvonly" });
+      peer.addEventListener("track", event => { if (event.track.kind === "video") stream.addTrack(event.track); });
+      peer.addEventListener("connectionstatechange", () => {
+        if (peer.connectionState === "failed") terminal.abort("ended");
+      });
+      await peer.setLocalDescription(await peer.createOffer());
+      await gather(peer, signal);
+      signal.throwIfAborted();
+      const response = await fetch("/__stage_offer?version=" + scope.version, { method: "POST", signal,
+        headers: { "Content-Type": "application/sdp" }, body: peer.localDescription.sdp });
+      if (response.status !== 201) throw new Error("Staging signaling rejected");
+      await peer.setRemoteDescription({ type: "answer", sdp: await response.text() });
+      signal.throwIfAborted();
+      complete = true;
+      return { scope, stream, close, terminal: terminal.signal };
+    } finally { if (!complete) close(); }
+  },
+}, () => document.createElement("video"), state => { canvas.dataset.media = state; });
+
+window.rtspFixture = {
+  open(version, mode) {
+    playback.replace({
+      scope: { screenId: scene.screenId, version },
+      placement: { mode, x: -2, y: mode === "floor" ? 0 : 2, z: 1, width: 6, height: 3, yaw: 15 },
+      surface: engine,
+    });
+  },
+  async stats() {
+    let sampled = false;
+    try {
+      const stats = await currentPeer?.getStats();
+      if (stats) {
+        let selected;
+        for (const item of stats.values()) {
+          if (item.type === "transport" && item.selectedCandidatePairId) selected = stats.get(item.selectedCandidatePairId);
+          if (item.type === "inbound-rtp" && item.kind === "video" && Number.isSafeInteger(item.framesDecoded)) {
+            observedFrames = Math.max(observedFrames, item.framesDecoded);
+            sampled = true;
+          }
+        }
+        if (selected?.state === "succeeded") protocol = stats.get(selected.localCandidateId)?.protocol ?? "";
+      }
+    } catch { /* the final counters may still be used after the peer is closed */ }
+    return { frames: observedFrames, ice: protocol, state: canvas.dataset.media,
+      sampled, closed: currentPeer?.connectionState === "closed" };
+  },
+  async retry(version) {
+    const peer = new RTCPeerConnection({ iceServers: [] });
+    const signal = AbortSignal.timeout(7000);
+    try {
+      peer.addTransceiver("video", { direction: "recvonly" });
+      await peer.setLocalDescription(await peer.createOffer());
+      await gather(peer, signal);
+      const response = await fetch("/__stage_offer?version=" + version, { method: "POST", signal,
+        headers: { "Content-Type": "application/sdp" }, body: peer.localDescription.sdp });
+      return response.status;
+    } finally { peer.close(); }
+  },
+};
+window.addEventListener("pagehide", () => { playback.stop(); engine.dispose(); });
+</script>
+</html>
