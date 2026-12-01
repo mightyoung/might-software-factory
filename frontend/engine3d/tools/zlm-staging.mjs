@@ -31,7 +31,9 @@ export async function prepareZlm(scratch, secret, controlKey) {
   const controlConfig = join(scratch, "config.toml");
   if (withControl) await writeFile(controlConfig, gowvpConfig({
     controlKey, mediaKey: secret, password: randomBytes(16).toString("hex"),
-  }), { mode: 0o600 });
+  // The private scratch directory is 0700. Within the throwaway container the
+  // copy must be readable even when the image runs a different uid without DAC override.
+  }), { mode: 0o644 });
   const owner = randomBytes(16).toString("hex");
   const name = "msf-zlm-" + owner;
   const containerId = /^[0-9a-f]{64}$/;
@@ -120,7 +122,12 @@ enable_mp4=0
           reportsDependencyFailure: /shared librar|GLIBC_|not found.*\.so/i.test(log),
           reportsMediaChildExit: /MediaServer.*(?:exit|退出)|zlm.*运行失败/i.test(log),
           reportsControlStart: /服务启动成功|starting http|listening.*18888/i.test(log),
-          reportsHttpConfig: /\bHTTPPort\b|http.*timeout/i.test(log) };
+          reportsHttpConfig: /\bHTTPPort\b|http.*timeout/i.test(log),
+          deniesControlConfigRead: /config\.toml[^\r\n]*permission denied/i.test(log),
+          deniesMediaConfigRead: /zlm\.ini[^\r\n]*permission denied/i.test(log),
+          deniesLogAccess: /logs?[^\r\n]*permission denied/i.test(log),
+          deniesDatabaseAccess: /staging\.db[^\r\n]*permission denied/i.test(log),
+          reportsDurationParseFailure: /unknown unit|invalid duration|time: missing unit/i.test(log) };
       } catch { return { transportDiagnosticsAvailable: false }; }
     },
     cleanup() {
