@@ -35,7 +35,7 @@ const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome, zlm, startupProbe, controlProbe;
+let vite, chrome, zlm, startupProbe, controlProbe, viewerProbe;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -242,6 +242,17 @@ paths:
     streamApp = selected.app;
     streamName = selected.stream;
     controlProof = { selected, health };
+    stage = "GoWVP pull channel";
+    // A real RTSP probe of the selected channel triggers GoWVP's on-demand pull
+    // before starting the two independently measured WebRTC viewers.
+    if (!await zlmIngest(streamApp, streamName)) {
+      try {
+        execFileSync("ffprobe", ["-v", "error", "-rtsp_transport", "tcp", "-timeout", "7000000",
+          "rtsp://127.0.0.1:18854/" + streamApp + "/" + streamName],
+        { stdio: "ignore", timeout: 12000 });
+      } catch { /* The next probe requires the actual registered RTSP media. */ }
+    }
+    await until(() => zlmIngest(streamApp, streamName), "GoWVP pull is registered");
   }
   const ingest = async () => {
     if (useGoWvp) return (await zlmIngest("source", path)) && (await zlmIngest(streamApp, streamName));
@@ -263,7 +274,7 @@ paths:
   active();
   async function viewer(mode) {
     const page = await chrome.newPage({ viewport: { width: 685, height: 480 } });
-    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false };
+    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false, whepStatus: null };
     await page.route("**/*", async route => {
       const u = new URL(route.request().url());
       if (u.origin !== fixture) { await route.abort(); return; }
@@ -279,6 +290,7 @@ paths:
         const headers = { "Content-Type": "application/sdp" };
         if (!useZlm) headers.Authorization = basic("testreader", reader);
         const response = await request(whep, { method: "POST", body, headers });
+        viewer.whepStatus = response.status;
         if (response.status !== 201) { await route.fulfill({ status: 502 }); return; }
         if (useZlm) {
           const resource = zlmDeleteLocation(media, response.headers.get("Location"));
@@ -308,6 +320,11 @@ paths:
   stage = "dual decode";
   const bothMs = await until(async () => {
     const [x, y] = await Promise.all([stats(a.page), stats(b.page)]);
+    viewerProbe = [a, b].map((v, index) => ({
+      whepStatus: v.whepStatus, returnedDistinctResource: !!v.id,
+      frames: (index ? y : x).frames, udp: (index ? y : x).ice === "udp",
+      playing: (index ? y : x).state === "playing",
+    }));
     return a.id && b.id && a.id !== b.id && [x, y].every(z => z.frames > 10 && z.ice === "udp" && z.state === "playing");
   }, "two independently decoded live streams");
   // Chrome can suspend drawing in a background tab even while its WebRTC receiver decodes.
@@ -381,6 +398,7 @@ paths:
     console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
   }
   if (useGoWvp && stage === "GoWVP control plane") console.error(JSON.stringify({ controlProbe, ...await zlm.diagnostics() }));
+  if (useGoWvp && stage === "dual decode") console.error(JSON.stringify({ viewerProbe }));
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
   await chrome?.close().catch(() => {});
