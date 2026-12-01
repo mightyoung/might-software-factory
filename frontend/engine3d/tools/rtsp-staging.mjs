@@ -1,7 +1,8 @@
 /** Opt-in loopback acceptance; no live cameras, deploy changes, or network downloads. */
 import assert from "node:assert/strict";
-import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { fork, spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { createSocket } from "node:dgram";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer as tcpServer } from "node:net";
@@ -11,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createServer } from "vite";
-import { prepareZlm, zlmDeleteLocation, zlmImage } from "./zlm-staging.mjs";
+import { prepareZlm, zlmBuildHash, zlmDeleteLocation, zlmImage } from "./zlm-staging.mjs";
 import { channelId, controlOrigin, controlResponse, gowvpImage, selectedChannel, sourcePath } from "./gowvp-staging.mjs";
 
 const [binArg, clipArg, evidenceDir] = process.argv.slice(2);
@@ -33,6 +34,11 @@ if (bridge && (!useGoWvp || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(brid
   console.error("Invalid Studio loopback bridge configuration");
   process.exit(2);
 }
+const deadlineProbe = process.env.MSF_STAGE_VIEWER_DEADLINE === "1";
+if (deadlineProbe && (!useGoWvp || bridge)) {
+  console.error("The deadline fixture requires standalone loopback GoWVP");
+  process.exit(2);
+}
 const binary = useZlm ? null : await realpath(binArg), clip = await realpath(clipArg);
 if (binary) assert.equal(execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 5000 }).trim(), "v1.21.3");
 const media = "http://127.0.0.1:18889", api = "http://127.0.0.1:18897";
@@ -46,7 +52,7 @@ const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome, zlm, startupProbe, controlProbe, viewerProbe, hookProbe, pullProbe, selectedId;
+let vite, chrome, zlm, deadlineWorker, startupProbe, controlProbe, viewerProbe, hookProbe, pullProbe, selectedId;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -219,7 +225,13 @@ paths:
       return false;
     }
   }, "gateway startup");
-  let health, controlProof;
+  let health, controlProof, mediaBuild = null;
+  if (deadlineProbe) {
+    try {
+      const response = await zlmRequest("version");
+      if (response.ok) mediaBuild = zlmBuildHash(await response.json());
+    } catch { /* builds without the version API remain unverified */ }
+  }
   if (useGoWvp) {
     stage = "GoWVP control plane";
     await until(async () => {
@@ -410,12 +422,33 @@ paths:
     assert.equal((await bridgePost("/stage/commit")).status, 204, "Studio commit did not confirm pending replay");
     pendingDeltas = await measureBoth("pending replay");
   }
-  stage = bridge ? "Studio replacement process replay" : "isolated revocation";
+  stage = bridge ? "Studio replacement process replay" : deadlineProbe ? "isolated viewer deadline" : "isolated revocation";
   const clock = Date.now();
-  let revokeStatus;
+  let revokeStatus, expiry;
   if (bridge) {
     revokeStatus = (await bridgePost("/stage/replay")).status;
     assert.equal(revokeStatus, 204, "Studio replacement replay did not confirm A gateway removal");
+  } else if (deadlineProbe) {
+    const deadline = Date.now() + 10000;
+    deadlineWorker = fork(fileURLToPath(new URL("./zlm-staging-deadline.mjs", import.meta.url)), [],
+      { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [], env: {} });
+    const done = once(deadlineWorker, "exit").catch(() => [null, "error"]);
+    let receipt;
+    deadlineWorker.once("message", result => { receipt = result; });
+    deadlineWorker.send({ deadline, resource: a.deleteUrl }, error => {
+      if (error) deadlineWorker.kill();
+    });
+    const before = await measureBoth("before viewer deadline");
+    assert.ok(Date.now() < deadline, "the live baseline crossed the deadline");
+    const [exit] = await Promise.race([done, sleep(19000, [null], { signal: cancelled.signal, ref: false })]);
+    assert.equal(exit === 0, true, "deadline controller did not complete");
+    assert.ok(receipt?.attemptedAt >= deadline && receipt.removedAt >= receipt.attemptedAt &&
+      receipt.removedAt <= deadline + 4000 && receipt.deleteStatus === 200 && receipt.absentStatus === 404,
+      "unconfirmed or late deadline removal");
+    a.allowed = false;
+    revokeStatus = receipt.deleteStatus;
+    expiry = { before, attemptedOffsetMs: receipt.attemptedAt - deadline,
+      removedOffsetMs: receipt.removedAt - deadline, absentStatus: receipt.absentStatus, mediaBuild };
   } else {
     a.allowed = false;
     const deleteA = () => request(a.deleteUrl, { method: "DELETE" });
@@ -438,8 +471,8 @@ paths:
   const [a0, b0] = await Promise.all([stats(a.page), stats(b.page)]);
   await sleep(2200, undefined, { signal: cancelled.signal });
   const [a1, b1] = await Promise.all([stats(a.page), stats(b.page)]);
-  assert.ok(a0.sampled || (!bridge && a0.closed), "first A counter unavailable");
-  assert.ok(a1.sampled || (!bridge && a1.closed), "second A counter unavailable");
+  assert.ok(a0.sampled || (!bridge && !deadlineProbe && a0.closed), "first A counter unavailable");
+  assert.ok(a1.sampled || (!bridge && !deadlineProbe && a1.closed), "second A counter unavailable");
   assert.ok(b0.sampled && b1.sampled, "B counters unavailable");
   assert.equal(a1.frames - a0.frames, 0, "revoked browser still decoding");
   assert.ok(b1.frames - b0.frames >= 10, "other viewer stopped decoding");
@@ -473,6 +506,7 @@ paths:
       control.gowvpBuild = controlProof.health.git_hash;
   }
   const report = { gateway: useGoWvp ? gowvpImage : useZlm ? zlmImage : "MediaMTX v1.21.3", ...control,
+    ...(expiry ? { isolatedViewerDeadline: expiry } : {}),
     twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
     removedMs, observationMs: Date.now() - clock, revokeStatus, retryStatus: denied,
@@ -508,6 +542,10 @@ paths:
   if (useGoWvp && stage === "dual decode") console.error(JSON.stringify({ viewerProbe }));
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
+  if (deadlineWorker?.exitCode === null && deadlineWorker.signalCode === null) {
+    deadlineWorker.kill();
+    await Promise.race([once(deadlineWorker, "exit").catch(() => {}), sleep(1500)]);
+  }
   await chrome?.close().catch(() => {});
   await vite?.close().catch(() => {});
   for (const { proc } of children.reverse()) {

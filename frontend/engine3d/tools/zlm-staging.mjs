@@ -25,6 +25,12 @@ export function zlmDeleteLocation(origin, location) {
   return { id, url: url.href };
 }
 
+export function zlmBuildHash(payload) {
+  const hash = payload?.data?.commitHash;
+  return payload?.code === 0 && typeof hash === "string" && /^[a-f0-9]{7,40}$/i.test(hash)
+    ? hash.toLowerCase() : null;
+}
+
 export async function prepareZlm(scratch, secret, controlKey) {
   const config = join(scratch, "zlm.ini");
   const withControl = controlKey !== undefined;
