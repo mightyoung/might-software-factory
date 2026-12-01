@@ -69,7 +69,13 @@ port=0
 [protocol]
 enable_hls=0
 enable_mp4=0
-  `, { mode: withControl ? 0o644 : 0o444 });
+  // The combined image hot-writes callback settings inside its disposable
+  // container; host access still requires traversing the private scratch dir.
+  `, { mode: withControl ? 0o666 : 0o444 });
+  if (withControl) {
+    const { chmod } = await import("node:fs/promises");
+    await chmod(config, 0o666);
+  }
   function docker(...args) {
     return execFileSync("docker", [dockerSocket, ...args], { encoding: "utf8", timeout: 4500,
       stdio: ["ignore", "pipe", "ignore"] }).trim();

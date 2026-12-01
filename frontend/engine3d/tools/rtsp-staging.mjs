@@ -35,7 +35,7 @@ const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome, zlm, startupProbe, controlProbe, viewerProbe;
+let vite, chrome, zlm, startupProbe, controlProbe, viewerProbe, hookProbe;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -221,6 +221,21 @@ paths:
         return false;
       }
     }, "GoWVP sees attached media server", 36000);
+    stage = "GoWVP callback configuration";
+    await until(async () => {
+      const response = await zlmRequest("getServerConfig");
+      const out = await response.json();
+      const row = out.code === 0 ? out.data?.[0] : undefined;
+      const route = row?.["hook.on_stream_not_found"];
+      let internalRoute = false;
+      try {
+        const url = new URL(route);
+        internalRoute = url.origin === "http://127.0.0.1:15123" &&
+          url.pathname === "/webhook/on_stream_not_found" && !url.username && !url.password;
+      } catch { /* setting is missing or invalid */ }
+      hookProbe = { enabled: String(row?.["hook.enable"]) === "1", internalRoute };
+      return hookProbe.enabled && hookProbe.internalRoute;
+    }, "GoWVP's internal pull callback appears on ZLMediaKit");
   }
   // GoWVP configures its bundled ZLM at startup. Begin publishing after its
   // control plane has reported the owned media server, not during that handoff.
@@ -398,6 +413,7 @@ paths:
     console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
   }
   if (useGoWvp && stage === "GoWVP control plane") console.error(JSON.stringify({ controlProbe, ...await zlm.diagnostics() }));
+  if (useGoWvp && stage === "GoWVP callback configuration") console.error(JSON.stringify({ hookProbe, ...await zlm.diagnostics() }));
   if (useGoWvp && stage === "dual decode") console.error(JSON.stringify({ viewerProbe }));
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
