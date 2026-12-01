@@ -11,6 +11,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -20,26 +21,26 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.net.URLDecoder;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import static com.mightyoung.softwarefactory.identity.SessionSensitiveContracts.Enforcement.ENFORCING;
@@ -61,7 +62,7 @@ class StudioGatewayRevocationPostgresTest {
 
     @Test
     @EnabledIfEnvironmentVariable(named = "MSF_STUDIO_GATEWAY_FIXTURE", matches = "1")
-    void actualGatewayObservesCommittedGrantWithdrawalForOnlyOneViewer() throws Exception {
+    void replacedReplayProcessClosesOnlyTheCommittedViewerWhileGatewayStaysAlive(@TempDir Path scratch) throws Exception {
         String url = "jdbc:postgresql://127.0.0.1:5432/msf_studio_auth_test";
         String password = System.getenv("PGPASSWORD");
         var seed = new JdbcTemplate(new DriverManagerDataSource(url, "postgres", password));
@@ -100,15 +101,19 @@ class StudioGatewayRevocationPostgresTest {
         new SecureRandom().nextBytes(nonce);
         String bearer = "Bearer " + HexFormat.of().formatHex(nonce);
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
-        var expiry = Executors.newSingleThreadScheduledExecutor();
         var transport = Executors.newSingleThreadExecutor();
-        var bridge = new Bridge(bearer, new StudioPlayerReads(source, boundaries, human), expiry);
+        var directory = Files.createDirectory(scratch.resolve("peer-map"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        var bridge = new Bridge(bearer, new StudioPlayerReads(source, boundaries, human), directory);
+        // No in-process player handles. This acceptance must be delivered via the outbox and a fresh JVM.
+        var local = new StudioPlaybackSessions((ignored, screen, version) -> java.util.Optional.empty(),
+                (tenant, ref, deadline) -> { throw new AssertionError("local fast path must not allocate"); }, Clock.systemUTC());
         var changes = new StudioAccessChanges(source, boundaries, human, new StudioAccessManager(boundaries));
         var transaction = new TransactionTemplate(transactions);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         bridge.revoke = rollback -> {
             var manager = identity(MANAGER, 0);
-            assertTrue(Instant.now().plusSeconds(6).isBefore(bridge.viewers.get(A).deadline),
+            assertTrue(Instant.now().plusSeconds(12).isBefore(bridge.viewers.get(A).deadline),
                     "insufficient lease time to distinguish revocation from expiry");
             transaction.executeWithoutResult(status -> {
                 jdbc.queryForObject("select set_config('app.tenant_id',?,true)", String.class, TENANT.toString());
@@ -116,17 +121,22 @@ class StudioGatewayRevocationPostgresTest {
                 var scope = new HumanSessionAuthorityTransaction.WriteScope(manager,
                         HumanSessionAuthorityTransaction.Guard.GLOBAL_SECURITY, List.of(TENANT));
                 boolean changed = boundaries.withGuarded(scope,
-                        proof -> changes.revokeVideoSource(scope, proof, A, SOURCE, UUID.randomUUID(), bridge.sessions));
+                        proof -> changes.revokeVideoSource(scope, proof, A, SOURCE, UUID.randomUUID(), local));
                 assertTrue(changed);
-                assertEquals(0, bridge.viewers.get(A).deleteStatus, "no WHEP DELETE before commit");
                 if (rollback) status.setRollbackOnly();
             });
             long epoch = seed.queryForObject("select auth_epoch from public.tenant_member where tenant_id=? and id=?",
                     Long.class, TENANT, A);
             assertEquals(rollback ? 0 : 1, epoch);
-            if (rollback) assertEquals(0, bridge.viewers.get(A).deleteStatus, "no WHEP DELETE after rollback");
-            else bridge.confirmRemoved();
+            if (rollback) {
+                assertEquals(0, queued(seed), "rollback must not leave a replay item");
+            } else {
+                assertEquals(1, queued(seed), "commit must enqueue one revocation");
+                bridge.firstWorker = bridge.runWorker("defer");
+                assertEquals(1, queued(seed), "failed first delivery must retain the item");
+            }
         };
+        bridge.confirmReplay = () -> assertEquals(0, queued(seed), "successful replay must acknowledge the item");
         server.setExecutor(transport);
         server.createContext("/stage/", bridge::handle);
         server.start();
@@ -149,7 +159,7 @@ class StudioGatewayRevocationPostgresTest {
             assertTrue(child.waitFor(180, TimeUnit.SECONDS), "gateway/browser fixture timed out");
             output.join(Duration.ofSeconds(5));
             assertEquals(0, child.exitValue(), "gateway/browser did not complete acceptance");
-            assertTrue(bridge.committed && bridge.denied, "missing committed application denial");
+            assertTrue(bridge.committed && bridge.replayed && bridge.denied, "missing replay or application denial");
         } finally {
             if (child != null && child.isAlive()) {
                 child.destroy();
@@ -157,19 +167,17 @@ class StudioGatewayRevocationPostgresTest {
             }
             server.stop(0);
             transport.shutdownNow();
-            expiry.shutdownNow();
         }
     }
 
     @Test void gatewayDeleteResourceStaysAtThePinnedLoopbackEndpoint() {
-        var accepted = resource(DELETE_PATH + "?token=one%2Btwo&id=peer-1");
-        assertEquals("peer-1", accepted.id());
-        assertEquals(MEDIA + DELETE_PATH + "?id=peer-1&token=one%2Btwo", accepted.url().toString());
+        var accepted = StudioGatewayMapping.canonical(DELETE_PATH + "?token=one%2Btwo&id=peer-1");
+        assertEquals(MEDIA + DELETE_PATH + "?id=peer-1&token=one%2Btwo", accepted.toString());
         for (String bad : List.of("http://127.0.0.1:18890" + DELETE_PATH + "?id=x&token=y",
                 "//example.invalid" + DELETE_PATH + "?id=x&token=y",
                 DELETE_PATH + "?id=x&id=y&token=z", DELETE_PATH + "?id=x&token=y&unknown=z",
                 DELETE_PATH + "?id=x&token=y#fragment", DELETE_PATH + "?id=x&token=%0Ay"))
-            assertThrows(IllegalArgumentException.class, () -> resource(bad));
+            assertThrows(IllegalArgumentException.class, () -> StudioGatewayMapping.canonical(bad));
     }
 
     private static void seed(JdbcTemplate jdbc) {
@@ -203,23 +211,74 @@ class StudioGatewayRevocationPostgresTest {
         return request;
     }
 
+    private static int queued(JdbcTemplate owner) {
+        return owner.queryForObject("""
+                select count(*) from public.studio_video_revocation
+                where tenant_id=? and member_id=? and source_ref=?
+                """, Integer.class, TENANT, A, SOURCE);
+    }
+
     private static final class Bridge {
         private final byte[] bearer;
-        private final StudioPlaybackSessions sessions;
-        private final HttpClient media = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
-                .followRedirects(HttpClient.Redirect.NEVER).build();
+        private final StudioPlayerReads reads;
+        private final StudioVideoPeers peers;
+        private final Path directory;
+        private final StudioGatewayMapping mapping;
+        private final HttpClient media = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
         private final Map<UUID, Viewer> viewers = new HashMap<>();
+        private final HashSet<String> gatewayIds = new HashSet<>();
         private URI offerTarget;
-        // All requests execute serially; volatile flags publish completion back to the JUnit thread.
-        private Viewer pending;
         private java.util.function.Consumer<Boolean> revoke;
+        private Runnable confirmReplay;
+        private long firstWorker;
         private boolean rolledBack;
-        private volatile boolean committed, denied;
+        // All requests execute serially; volatile flags publish completion back to the JUnit thread.
+        private volatile boolean committed, replayed, denied;
 
-        private Bridge(String bearer, StudioPlayerReads reads, ScheduledExecutorService expiry) {
+        private Bridge(String bearer, StudioPlayerReads reads, Path directory) throws IOException {
             this.bearer = bearer.getBytes(StandardCharsets.US_ASCII);
-            sessions = new StudioPlaybackSessions(reads, this::negotiate, Clock.systemUTC());
-            expiry.scheduleWithFixedDelay(sessions::expire, 250, 250, TimeUnit.MILLISECONDS);
+            this.reads = reads;
+            this.directory = directory;
+            this.mapping = new StudioGatewayMapping(directory);
+            peers = new StudioVideoPeers(StudioGatewayReplayWorker.database("peer"), new StudioVideoPeers.Transport() {
+                @Override public String open(StudioVideoPeers.Allocation allocation, String offer) {
+                    return negotiate(allocation, offer);
+                }
+
+                @Override public void close(UUID tenant, UUID peer) {
+                    try {
+                        int code = delete(mapping.read(tenant, peer));
+                        if (code != 200 && code != 404) throw new IllegalStateException("Gateway close unavailable");
+                    } catch (IOException failure) {
+                        throw new IllegalStateException("Gateway mapping unavailable");
+                    }
+                }
+            });
+        }
+
+        private long runWorker(String operation) {
+            Process child = null;
+            try {
+                String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+                child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "-cp", classpath, StudioGatewayReplayWorker.class.getName(), operation, directory.toString(), TENANT.toString())
+                        .redirectErrorStream(true).start();
+                assertTrue(child.waitFor(10, TimeUnit.SECONDS), "replay process did not exit");
+                if (child.exitValue() != 0) {
+                    var diagnostic = new String(child.getInputStream().readNBytes(1024), StandardCharsets.US_ASCII).strip();
+                    if (diagnostic.matches("Studio replay worker failed: [a-zA-Z0-9]+")) System.err.println(diagnostic);
+                }
+                assertEquals(0, child.exitValue(), "replay process did not confirm the expected state");
+                return child.pid();
+            } catch (IOException failure) {
+                throw new IllegalStateException("Replay process unavailable");
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Replay process interrupted");
+            } finally {
+                if (child != null && child.isAlive()) child.destroyForcibly();
+            }
         }
 
         private void handle(HttpExchange tx) throws IOException {
@@ -254,6 +313,17 @@ class StudioGatewayRevocationPostgresTest {
                             committed = !rollback;
                             send(tx, 204);
                         }
+                        case "/stage/replay" -> {
+                            assertEquals(-1, tx.getRequestBody().read());
+                            assertTrue(committed && !replayed && firstWorker > 0);
+                            assertTrue(Instant.now().plusSeconds(8).isBefore(viewers.get(A).deadline),
+                                    "replay must complete before any lease cutoff");
+                            assertNotEquals(firstWorker, runWorker("deliver"), "the first process must have been replaced");
+                            confirmReplay.run();
+                            assertTrue(Instant.now().isBefore(viewers.get(A).deadline));
+                            replayed = true;
+                            send(tx, 204);
+                        }
                         default -> send(tx, 404);
                     }
                 } catch (Exception | AssertionError failure) {
@@ -271,63 +341,51 @@ class StudioGatewayRevocationPostgresTest {
             assertTrue(offer.length > 0 && offer.length <= MAX_SDP);
             boolean retry = member.equals(A) && committed;
             assertEquals(retry, viewers.containsKey(member));
-            pending = new Viewer(offer);
-            try {
-                // The retry uses the current member epoch; denial proves the grant is gone,
-                // rather than merely testing an outdated authentication proof.
-                var lease = sessions.open(identity(member, retry ? 1 : 0), SCREEN, VERSION);
-                if (retry && lease.isEmpty() && pending.resource == null) {
-                    denied = true;
-                    send(tx, 403);
-                    return;
-                }
-                assertFalse(retry, "renewed authorization unexpectedly produced a gateway peer");
-                assertTrue(lease.isPresent());
-                viewers.put(member, pending);
-                tx.getResponseHeaders().set("Content-Type", "application/sdp");
-                tx.sendResponseHeaders(201, pending.answer.length);
-                tx.getResponseBody().write(pending.answer);
-            } finally {
-                pending = null;
+            var request = identity(member, retry ? 1 : 0);
+            var ref = reads.readSceneVideoSource(request, SCREEN, VERSION);
+            if (retry && ref.isEmpty()) {
+                assertTrue(replayed);
+                denied = true;
+                send(tx, 403);
+                return;
             }
+            assertFalse(retry);
+            assertEquals(SOURCE, ref.orElseThrow());
+            var scope = new StudioVideoPeers.Scope(TENANT, member, ref.orElseThrow());
+            var deadline = Instant.now().plusSeconds(29);
+            var peer = peers.open(scope, request.context().memberAuthEpoch(), deadline,
+                    new String(offer, StandardCharsets.UTF_8)).orElseThrow();
+            if (!reads.readSceneVideoSource(request, SCREEN, VERSION).equals(ref)) {
+                peers.close(TENANT, peer.peerId());
+                throw new IllegalStateException("Playback permission changed");
+            }
+            viewers.put(member, new Viewer(deadline));
+            var answer = peer.answer().getBytes(StandardCharsets.UTF_8);
+            tx.getResponseHeaders().set("Content-Type", "application/sdp");
+            tx.sendResponseHeaders(201, answer.length);
+            tx.getResponseBody().write(answer);
         }
 
-        private StudioPlaybackSessions.Peer negotiate(UUID tenant, String source, Instant deadline) {
-            var viewer = pending;
-            assertEquals(TENANT, tenant);
-            assertEquals(SOURCE, source);
+        private String negotiate(StudioVideoPeers.Allocation allocation, String offer) {
+            assertEquals(TENANT, allocation.scope().tenant());
+            assertEquals(SOURCE, allocation.scope().sourceRef());
             var reply = request(HttpRequest.newBuilder(offerTarget).header("Content-Type", "application/sdp")
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(viewer.offer)));
+                    .POST(HttpRequest.BodyPublishers.ofString(offer)));
             try (var body = reply.body()) {
                 assertEquals(201, reply.statusCode());
-                var resource = resource(reply.headers().firstValue("Location").orElseThrow());
-                assertFalse(viewers.values().stream().anyMatch(other -> other.resource.id().equals(resource.id())));
-                viewer.resource = resource;
-                viewer.answer = body.readNBytes(MAX_SDP + 1);
-                assertTrue(viewer.answer.length > 0 && viewer.answer.length <= MAX_SDP);
-                assertTrue(Instant.now().isBefore(deadline));
-                viewer.deadline = deadline;
-                return () -> close(viewer);
-            } catch (IOException | RuntimeException | AssertionError failure) {
-                if (viewer.resource != null) close(viewer);
+                var resource = StudioGatewayMapping.canonical(reply.headers().firstValue("Location").orElseThrow());
+                assertTrue(gatewayIds.add(resource.getRawQuery().split("&", 2)[0]), "gateway reused a viewer identifier");
+                // Do not publish SDP until the exact handle is in the owner-only map.
+                try {
+                    mapping.write(TENANT, allocation.peerId(), resource);
+                } catch (IOException missingMapping) {
+                    try { delete(resource); } catch (RuntimeException cleanupUnconfirmed) { /* fixture shuts down */ }
+                    throw missingMapping;
+                }
+                return new String(body.readNBytes(MAX_SDP + 1), StandardCharsets.UTF_8);
+            } catch (IOException failure) {
                 throw new IllegalStateException("Gateway response unavailable");
             }
-        }
-
-        private synchronized void close(Viewer viewer) {
-            if (viewer.deleteStatus != 0) return;
-            int status = delete(viewer.resource.url());
-            if (status != 200 && status != 404) throw new IllegalStateException("Gateway close unavailable");
-            viewer.closeThread = Thread.currentThread();
-            viewer.deleteStatus = status;
-        }
-
-        private void confirmRemoved() {
-            var a = viewers.get(A);
-            assertEquals(200, a.deleteStatus, "commit must delete the actual A gateway resource");
-            assertSame(Thread.currentThread(), a.closeThread, "expiry sweep, not the commit, deleted A");
-            assertEquals(404, delete(a.resource.url()), "A gateway resource still exists");
-            assertEquals(0, viewers.get(B).deleteStatus, "B close was called");
         }
 
         private int delete(URI resource) {
@@ -352,38 +410,6 @@ class StudioGatewayRevocationPostgresTest {
         }
     }
 
-    private static class Viewer {
-        final byte[] offer;
-        byte[] answer;
-        Resource resource;
-        Instant deadline;
-        Thread closeThread;
-        volatile int deleteStatus;
-        Viewer(byte[] offer) { this.offer = offer; }
-    }
+    private record Viewer(Instant deadline) {}
 
-    private record Resource(String id, URI url) {}
-
-    private static Resource resource(String location) {
-        if (location.length() > 1024 || location.chars().anyMatch(c -> c <= 32 || c == 127))
-            throw new IllegalArgumentException("Invalid WHEP resource");
-        var parsed = MEDIA.resolve(location);
-        if (!Objects.equals(MEDIA.getScheme(), parsed.getScheme()) || !Objects.equals(MEDIA.getRawAuthority(), parsed.getRawAuthority())
-                || !DELETE_PATH.equals(parsed.getRawPath()) || parsed.getRawFragment() != null || parsed.getRawQuery() == null)
-            throw new IllegalArgumentException("Invalid WHEP resource");
-        var fields = new HashMap<String, String>();
-        for (var pair : parsed.getRawQuery().split("&", -1)) {
-            var parts = pair.split("=", 2);
-            if (parts.length != 2 || !List.of("id", "token").contains(parts[0]))
-                throw new IllegalArgumentException("Invalid WHEP resource");
-            var value = URLDecoder.decode(parts[1], StandardCharsets.UTF_8);
-            if (!value.matches("[A-Za-z0-9_.:+/=-]{1,128}") || fields.putIfAbsent(parts[0], value) != null)
-                throw new IllegalArgumentException("Invalid WHEP resource");
-        }
-        var id = fields.get("id");
-        var token = fields.get("token");
-        if (id == null || token == null) throw new IllegalArgumentException("Invalid WHEP resource");
-        return new Resource(id, MEDIA.resolve(DELETE_PATH + "?id=" + URLEncoder.encode(id, StandardCharsets.UTF_8)
-                + "&token=" + URLEncoder.encode(token, StandardCharsets.UTF_8)));
-    }
 }
