@@ -59,3 +59,10 @@ Studio 可选择设备、告警、墙体、区域四种静态放映卡；从快�
 测试用项目已有锁定开发传递依赖 `meshoptimizer@1.1.1`（MIT）对原创合成三角面执行 `encodeGltfBuffer(..., "ATTRIBUTES", 0)`，不使用第三方模型文件。Node 验证真实编码、独立 Worker 传输、窄格式与预算；浏览器需运行相应回归，验证实际绘制及释放。更宽的 Meshopt 格式、正式资产管线和对真实厂区模型的验收不在此切片。
 
 工程测试用的 WebGL 探针不进入 Studio 或 Player 构建。它用同一渲染器比较同材质同坐标的 500 个合成方块，记录绘制次数、三角面数和清理前后的跟踪几何体数；这些结果不代表实际显卡帧率、显存或产线容量。
+
+目标网关可用同一夹具验收：在隔离 Linux amd64 机上预拉取
+`zlmediakit/zlmediakit@sha256:6a1189ea2af2df66af3519bb984a0f7c146dc9cdac2a51ade3d7347aa27cd685`，再运行
+`node tools/rtsp-staging.mjs --zlm /absolute/demo.mp4`。CI 在上述夹具改动时单独验证。
+ZLMediaKit 验收将 WHEP 返回的单会话终止资源保留在测试服务端，严格限定于同一回环源及单会话路由；
+不会替换成关闭整条 RTSP 流。这里测试独立 ZLMediaKit 媒体组件，不启动 GoWVP 控制面，
+也不代表正式权限接线或跨主机验收。

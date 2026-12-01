@@ -11,26 +11,28 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { prepareZlm, zlmDeleteLocation, zlmImage } from "./zlm-staging.mjs";
 
 const [binArg, clipArg, evidenceDir] = process.argv.slice(2);
-if (process.argv.length < 4 || process.argv.length > 5 || !isAbsolute(binArg) || !isAbsolute(clipArg) ||
+const useZlm = binArg === "--zlm";
+if (process.argv.length < 4 || process.argv.length > 5 || (!useZlm && !isAbsolute(binArg)) || !isAbsolute(clipArg) ||
     (evidenceDir !== undefined && !isAbsolute(evidenceDir))) {
-  console.error("usage: node tools/rtsp-staging.mjs /absolute/mediamtx /absolute/test-video.mp4 [/absolute/new-evidence-dir]");
+  console.error("usage: node tools/rtsp-staging.mjs /absolute/mediamtx|--zlm /absolute/test-video.mp4 [/absolute/new-evidence-dir]");
   process.exit(2);
 }
-const binary = await realpath(binArg), clip = await realpath(clipArg);
-assert.equal(execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 5000 }).trim(), "v1.21.3");
+const binary = useZlm ? null : await realpath(binArg), clip = await realpath(clipArg);
+if (binary) assert.equal(execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 5000 }).trim(), "v1.21.3");
 const media = "http://127.0.0.1:18889", api = "http://127.0.0.1:18897";
 const fixture = "http://127.0.0.1:18813";
 const path = "public-demo", version = "9007199254740993";
-const whep = media + "/" + path + "/whep";
+const whep = media + (useZlm ? "/index/api/whep?app=live&stream=" + path : "/" + path + "/whep");
 const scratch = await mkdtemp(join(tmpdir(), "msf-rtsp-stage-"));
 const publisher = randomBytes(18).toString("hex"), reader = randomBytes(18).toString("hex"), admin = randomBytes(18).toString("hex");
 const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString("base64");
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome;
+let vite, chrome, zlm, startupProbe;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -67,6 +69,9 @@ const request = (url, options = {}) => fetch(url, { redirect: "error",
 const brokerStatus = (resource, options = {}) => request(api + "/v3/" + resource, { headers: adminHeaders, ...options });
 const sessionPath = id => "webrtc/sessions/get/" + id;
 const safeUUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const zlmRequest = (endpoint, params = {}) => request(media + "/index/api/" + endpoint, {
+  method: "POST", body: new URLSearchParams({ secret: admin, ...params }),
+});
 async function until(check, context) {
   const start = Date.now();
   while (Date.now() - start < 14000) {
@@ -74,7 +79,7 @@ async function until(check, context) {
     if (await check()) return Date.now() - start;
     await sleep(150, undefined, { signal: cancelled.signal });
   }
-  throw new Error(context + " timed out");
+  assert.fail(context + " timed out");
 }
 const canvas = page => page.locator("#rtsp-scene");
 const stats = page => page.evaluate(() => window.rtspFixture.stats());
@@ -119,8 +124,17 @@ try {
   await requirePortsAvailable();
   active();
   stage = "owned gateway startup";
-  const configuration = join(scratch, "gateway.yml");
-  await writeFile(configuration, `logLevel: info
+  if (useZlm) {
+    zlm = await prepareZlm(scratch, admin);
+    stage = "owned ZLMediaKit container creation";
+    const args = zlm.create();
+    active();
+    stage = "owned gateway startup";
+    child("docker", args, "loopback ZLMediaKit container");
+    await until(() => zlm.ready(), "owned ZLMediaKit port bind");
+  } else {
+    const configuration = join(scratch, "gateway.yml");
+    await writeFile(configuration, `logLevel: info
 rtsp: true
 rtspTransports: [tcp]
 rtspAddress: 127.0.0.1:18854
@@ -152,17 +166,37 @@ paths:
   public-demo:
     source: publisher
 `, { mode: 0o600 });
-  const gateway = child(binary, [configuration], "loopback gateway",
-    "[API] started with listener on 127.0.0.1:18897 (TCP/HTTP)");
-  // Only after this child confirms its own bind may a credential reach the local socket.
-  await until(() => gateway.ready, "owned API bind");
+    const gateway = child(binary, [configuration], "loopback gateway",
+      "[API] started with listener on 127.0.0.1:18897 (TCP/HTTP)");
+    // Only after this child confirms its own bind may a credential reach the local socket.
+    await until(() => gateway.ready, "owned API bind");
+  }
   await until(async () => {
-    try { return (await brokerStatus("paths/list")).ok; } catch { return false; }
+    try {
+      if (!useZlm) return (await brokerStatus("paths/list")).ok;
+      const response = await zlmRequest("getMediaList");
+      startupProbe = { http: response.status };
+      const body = await response.json();
+      if (Number.isInteger(body.code)) startupProbe.api = body.code;
+      return response.ok && body.code === 0;
+    } catch (failure) {
+      startupProbe ??= { transport: failure?.name === "TypeError" ? "disconnected" : "unavailable" };
+      return false;
+    }
   }, "gateway startup");
+  stage = "RTSP ingest";
+
   child("ffmpeg", ["-nostdin", "-loglevel", "error", "-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-f", "mov", "-i", clip,
     "-map", "0:v:0", "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
-    "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
+    useZlm ? "rtsp://127.0.0.1:18854/live/" + path : "rtsp://testpub:" + publisher + "@127.0.0.1:18854/" + path], "RTSP publisher");
   const ingest = async () => {
+    if (useZlm) {
+      const r = await zlmRequest("getMediaList", { schema: "rtsp", app: "live", stream: path });
+      if (!r.ok) return false;
+      const body = await r.json();
+      return body.code === 0 && Array.isArray(body.data) &&
+        body.data.some(row => row.schema === "rtsp" && row.app === "live" && row.stream === path);
+    }
     const r = await brokerStatus("paths/get/" + path);
     return r.ok && (await r.json()).ready;
   };
@@ -178,7 +212,7 @@ paths:
   active();
   async function viewer(mode) {
     const page = await chrome.newPage({ viewport: { width: 685, height: 480 } });
-    const viewer = { page, allowed: true, id: null };
+    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false };
     await page.route("**/*", async route => {
       const u = new URL(route.request().url());
       if (u.origin !== fixture) { await route.abort(); return; }
@@ -188,15 +222,25 @@ paths:
       }
       if (!viewer.allowed) { await route.fulfill({ status: 403 }); return; }
       const body = route.request().postData();
-      if (!body || body.length > 65536 || viewer.id) { await route.fulfill({ status: 400 }); return; }
+      if (!body || body.length > 65536 || viewer.id || viewer.opening) { await route.fulfill({ status: 400 }); return; }
+      viewer.opening = true;
       try {
-        const response = await request(whep, { method: "POST", body,
-          headers: { "Content-Type": "application/sdp", Authorization: basic("testreader", reader) } });
-        const id = response.headers.get("ID") ?? "";
-        if (response.status !== 201 || !safeUUID.test(id)) { await route.fulfill({ status: 502 }); return; }
-        viewer.id = id;
+        const headers = { "Content-Type": "application/sdp" };
+        if (!useZlm) headers.Authorization = basic("testreader", reader);
+        const response = await request(whep, { method: "POST", body, headers });
+        if (response.status !== 201) { await route.fulfill({ status: 502 }); return; }
+        if (useZlm) {
+          const resource = zlmDeleteLocation(media, response.headers.get("Location"));
+          viewer.id = resource.id;
+          viewer.deleteUrl = resource.url;
+        } else {
+          const id = response.headers.get("ID") ?? "";
+          if (!safeUUID.test(id)) { await route.fulfill({ status: 502 }); return; }
+          viewer.id = id;
+        }
         await route.fulfill({ status: 201, contentType: "application/sdp", body: await response.text() });
       } catch { await route.fulfill({ status: 502 }); }
+      finally { viewer.opening = false; }
     });
     await page.goto(fixture + "/e2e/fixtures/staged-rtsp.html", { waitUntil: "domcontentloaded", timeout: 10000 });
     await page.waitForFunction(() => document.querySelector("canvas")?.dataset.engine === "ready" && !!window.rtspFixture,
@@ -215,15 +259,29 @@ paths:
     const [x, y] = await Promise.all([stats(a.page), stats(b.page)]);
     return a.id && b.id && a.id !== b.id && [x, y].every(z => z.frames > 10 && z.ice === "udp" && z.state === "playing");
   }, "two independently decoded live streams");
-  assert.ok(await visiblyChanged(a.page, av.before) >= 800, "floor pixels did not change");
-  assert.ok(await visiblyChanged(b.page, bv.before) >= 800, "upright pixels did not change");
-  const pairedScreens = evidenceDir ? await Promise.all([a, b].map(v => canvas(v.page).screenshot({ timeout: 4000 }))) : null;
+  // Chrome can suspend drawing in a background tab even while its WebRTC receiver decodes.
+  // Bring each receiver to the foreground and wait for real pixels rather than sampling one early frame.
+  async function provePlane(view, mode) {
+    stage = mode + " visual evidence";
+    await view.viewer.page.bringToFront();
+    let changed = 0;
+    await until(async () => {
+      changed = await visiblyChanged(view.viewer.page, view.before);
+      return changed >= 800;
+    }, mode + " canvas pixel change");
+    const image = evidenceDir ? await canvas(view.viewer.page).screenshot({ timeout: 4000 }) : null;
+    return { changed, image };
+  }
+  const floor = await provePlane(av, "floor"), upright = await provePlane(bv, "upright");
+  const pairedScreens = evidenceDir ? [floor.image, upright.image] : null;
   stage = "isolated revocation";
   a.allowed = false;
   const clock = Date.now();
-  const kick = await brokerStatus("webrtc/sessions/kick/" + a.id, { method: "POST" });
+  const deleteA = () => request(a.deleteUrl, { method: "DELETE" });
+  const kick = useZlm ? await deleteA() : await brokerStatus("webrtc/sessions/kick/" + a.id, { method: "POST" });
   assert.equal(kick.status, 200, "gateway did not close A");
-  await until(async () => (await brokerStatus(sessionPath(a.id))).status === 404, "A gateway removal");
+  await until(async () => (useZlm ? await deleteA() : await brokerStatus(sessionPath(a.id))).status === 404,
+    "A gateway removal");
   const removedMs = Date.now() - clock;
   const denied = await a.page.evaluate(v => window.rtspFixture.retry(v), version);
   assert.equal(denied, 403);
@@ -236,10 +294,11 @@ paths:
   assert.ok(b0.sampled && b1.sampled, "B counters unavailable");
   assert.equal(a1.frames - a0.frames, 0, "revoked browser still decoding");
   assert.ok(b1.frames - b0.frames >= 10, "other viewer stopped decoding");
-  assert.equal((await brokerStatus(sessionPath(b.id))).status, 200, "other viewer session missing");
+  if (!useZlm) assert.equal((await brokerStatus(sessionPath(b.id))).status, 200, "other viewer session missing");
   assert.ok(await ingest(), "shared RTSP ingest stopped");
-  const report = { gateway: "MediaMTX v1.21.3", twoViews: ["floor", "upright"], candidateProtocol: "udp",
-    bothMs, removedMs, observationMs: Date.now() - clock, revokeStatus: kick.status, retryStatus: denied,
+  const report = { gateway: useZlm ? zlmImage : "MediaMTX v1.21.3", twoViews: ["floor", "upright"], candidateProtocol: "udp",
+    bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
+    removedMs, observationMs: Date.now() - clock, revokeStatus: kick.status, retryStatus: denied,
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
     bDelta: b1.frames - b0.frames, ingestReady: true };
   if (pairedScreens) {
@@ -254,6 +313,9 @@ paths:
 } catch (failure) {
   // No SDP, session IDs, authentication data or absolute file paths in the receipt.
   console.error("RTSP staging failed at " + stage + (failure instanceof assert.AssertionError ? ": " + failure.message : " (" + (failure?.name ?? "unknown") + (failure?.code === "ENOSPC" ? " ENOSPC" : "") + ")"));
+  if (zlm && (stage === "owned gateway startup" || stage === "owned ZLMediaKit container creation")) {
+    console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
+  }
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
   await chrome?.close().catch(() => {});
@@ -267,6 +329,10 @@ paths:
       proc.kill("SIGKILL");
       await Promise.race([exited, sleep(2000)]);
     }
+  }
+  try { await zlm?.cleanup(); } catch {
+    console.error("RTSP staging could not verify owned ZLMediaKit container cleanup");
+    process.exitCode ||= 1;
   }
   await rm(scratch, { recursive: true, force: true });
   process.off("SIGINT", onInt);
