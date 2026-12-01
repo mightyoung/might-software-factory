@@ -82,7 +82,7 @@ const request = (url, options = {}) => fetch(url, { redirect: "error",
   signal: AbortSignal.any([cancelled.signal, AbortSignal.timeout(7000)]), ...options });
 const bridgePost = (path, body, type) => request(bridgeOrigin + path, {
   method: "POST", body, headers: { Authorization: "Bearer " + bridgeKey, ...(type ? { "Content-Type": type } : {}) },
-  ...(["/stage/commit", "/stage/replay"].includes(path)
+  ...(["/stage/commit", "/stage/replay", "/stage/ack"].includes(path)
     ? { signal: AbortSignal.any([cancelled.signal, AbortSignal.timeout(15000)]) } : {}),
 });
 const brokerStatus = (resource, options = {}) => request(api + "/v3/" + resource, { headers: adminHeaders, ...options });
@@ -426,8 +426,14 @@ paths:
       "A gateway removal");
   }
   const removedMs = Date.now() - clock;
-  const denied = await a.page.evaluate(v => window.rtspFixture.retry(v), version);
-  assert.equal(denied, 403);
+  const retryA = async () => {
+    const status = await a.page.evaluate(v => window.rtspFixture.retry(v), version);
+    assert.equal(status, 403);
+    return status;
+  };
+  let denied, ackStatus, postAckA, postAckB;
+  if (!bridge) denied = await retryA();
+  if (bridge) stage = "Studio playback before durable acknowledgment";
   await sleep(1800, undefined, { signal: cancelled.signal }); // Drain already delivered frames.
   const [a0, b0] = await Promise.all([stats(a.page), stats(b.page)]);
   await sleep(2200, undefined, { signal: cancelled.signal });
@@ -439,6 +445,21 @@ paths:
   assert.ok(b1.frames - b0.frames >= 10, "other viewer stopped decoding");
   if (!useZlm) assert.equal((await brokerStatus(sessionPath(b.id))).status, 200, "other viewer session missing");
   assert.ok(await ingest(), "shared RTSP ingest stopped");
+  if (bridge) {
+    stage = "Studio replacement process acknowledgment";
+    ackStatus = (await bridgePost("/stage/ack")).status;
+    assert.equal(ackStatus, 204, "Studio replacement process did not confirm durable acknowledgment");
+    denied = await retryA();
+    const [beforeA, beforeB] = await Promise.all([stats(a.page), stats(b.page)]);
+    await sleep(2200, undefined, { signal: cancelled.signal });
+    const [afterA, afterB] = await Promise.all([stats(a.page), stats(b.page)]);
+    assert.ok([beforeA, beforeB, afterA, afterB].every(view => view.sampled), "post-ack counters unavailable");
+    postAckA = afterA.frames - beforeA.frames;
+    postAckB = afterB.frames - beforeB.frames;
+    assert.equal(postAckA, 0, "the revoked browser resumed decoding after acknowledgment");
+    assert.ok(postAckB >= 10, "durable acknowledgment interrupted the other viewer");
+    assert.ok(await ingest(), "durable acknowledgment interrupted shared RTSP ingest");
+  }
   const control = {};
   if (controlProof) {
     const infoPath = "/channels/" + controlProof.selected.id + "/media_info";
@@ -455,7 +476,7 @@ paths:
     twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
     removedMs, observationMs: Date.now() - clock, revokeStatus, retryStatus: denied,
-    ...(bridge ? { backendGrantTransaction: true, replayProcessReplaced: true, rollbackDeltas, pendingDeltas } : {}),
+    ...(bridge ? { backendGrantTransaction: true, replayProcessReplaced: true, ackLossRecovered: true, ackStatus, rollbackDeltas, pendingDeltas, postAckDeltas: { a: postAckA, b: postAckB } } : {}),
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
     bDelta: b1.frames - b0.frames, ingestReady: true };
   if (pairedScreens) {

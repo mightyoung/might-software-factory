@@ -62,7 +62,7 @@ class StudioGatewayRevocationPostgresTest {
 
     @Test
     @EnabledIfEnvironmentVariable(named = "MSF_STUDIO_GATEWAY_FIXTURE", matches = "1")
-    void replacedReplayProcessClosesOnlyTheCommittedViewerWhileGatewayStaysAlive(@TempDir Path scratch) throws Exception {
+    void recoversLostAcknowledgementAfterTargetedGatewayClose(@TempDir Path scratch) throws Exception {
         String url = "jdbc:postgresql://127.0.0.1:5432/msf_studio_auth_test";
         String password = System.getenv("PGPASSWORD");
         var seed = new JdbcTemplate(new DriverManagerDataSource(url, "postgres", password));
@@ -136,7 +136,16 @@ class StudioGatewayRevocationPostgresTest {
                 assertEquals(1, queued(seed), "failed first delivery must retain the item");
             }
         };
-        bridge.confirmReplay = () -> assertEquals(0, queued(seed), "successful replay must acknowledge the item");
+        bridge.confirmInterrupted = () -> {
+            assertEquals(1, queued(seed), "the interrupted worker must not acknowledge the event");
+            assertEquals(List.of(true), closingState(seed, bridge.viewers.get(A).peerId()));
+            assertEquals(List.of(false), closingState(seed, bridge.viewers.get(B).peerId()));
+        };
+        bridge.confirmAcknowledged = () -> {
+            assertEquals(0, queued(seed), "already-absent peer must acknowledge the original event");
+            assertTrue(closingState(seed, bridge.viewers.get(A).peerId()).isEmpty(), "closed peer row was not removed");
+            assertEquals(List.of(false), closingState(seed, bridge.viewers.get(B).peerId()));
+        };
         server.setExecutor(transport);
         server.createContext("/stage/", bridge::handle);
         server.start();
@@ -159,7 +168,8 @@ class StudioGatewayRevocationPostgresTest {
             assertTrue(child.waitFor(180, TimeUnit.SECONDS), "gateway/browser fixture timed out");
             output.join(Duration.ofSeconds(5));
             assertEquals(0, child.exitValue(), "gateway/browser did not complete acceptance");
-            assertTrue(bridge.committed && bridge.replayed && bridge.denied, "missing replay or application denial");
+            assertTrue(bridge.committed && bridge.replayed && bridge.acknowledged && bridge.denied,
+                    "missing replay, acknowledgement or application denial");
         } finally {
             if (child != null && child.isAlive()) {
                 child.destroy();
@@ -218,6 +228,11 @@ class StudioGatewayRevocationPostgresTest {
                 """, Integer.class, TENANT, A, SOURCE);
     }
 
+    private static List<Boolean> closingState(JdbcTemplate owner, UUID peer) {
+        return owner.queryForList("select closing from public.studio_video_peer where tenant_id=? and peer_id=?",
+                Boolean.class, TENANT, peer);
+    }
+
     private static final class Bridge {
         private final byte[] bearer;
         private final StudioPlayerReads reads;
@@ -230,11 +245,11 @@ class StudioGatewayRevocationPostgresTest {
         private final HashSet<String> gatewayIds = new HashSet<>();
         private URI offerTarget;
         private java.util.function.Consumer<Boolean> revoke;
-        private Runnable confirmReplay;
-        private long firstWorker;
+        private Runnable confirmInterrupted, confirmAcknowledged;
+        private long firstWorker, secondWorker;
         private boolean rolledBack;
         // All requests execute serially; volatile flags publish completion back to the JUnit thread.
-        private volatile boolean committed, replayed, denied;
+        private volatile boolean committed, replayed, acknowledged, denied;
 
         private Bridge(String bearer, StudioPlayerReads reads, Path directory) throws IOException {
             this.bearer = bearer.getBytes(StandardCharsets.US_ASCII);
@@ -265,11 +280,12 @@ class StudioGatewayRevocationPostgresTest {
                         "-cp", classpath, StudioGatewayReplayWorker.class.getName(), operation, directory.toString(), TENANT.toString())
                         .redirectErrorStream(true).start();
                 assertTrue(child.waitFor(10, TimeUnit.SECONDS), "replay process did not exit");
-                if (child.exitValue() != 0) {
+                int expectedExit = "close-then-halt".equals(operation) ? StudioGatewayReplayWorker.HALT_AFTER_CLOSE : 0;
+                if (child.exitValue() != expectedExit) {
                     var diagnostic = new String(child.getInputStream().readNBytes(1024), StandardCharsets.US_ASCII).strip();
                     if (diagnostic.matches("Studio replay worker failed: [a-zA-Z0-9]+")) System.err.println(diagnostic);
                 }
-                assertEquals(0, child.exitValue(), "replay process did not confirm the expected state");
+                assertEquals(expectedExit, child.exitValue(), "replay process did not confirm the expected state");
                 return child.pid();
             } catch (IOException failure) {
                 throw new IllegalStateException("Replay process unavailable");
@@ -318,10 +334,21 @@ class StudioGatewayRevocationPostgresTest {
                             assertTrue(committed && !replayed && firstWorker > 0);
                             assertTrue(Instant.now().plusSeconds(8).isBefore(viewers.get(A).deadline),
                                     "replay must complete before any lease cutoff");
-                            assertNotEquals(firstWorker, runWorker("deliver"), "the first process must have been replaced");
-                            confirmReplay.run();
+                            secondWorker = runWorker("close-then-halt");
+                            assertNotEquals(firstWorker, secondWorker, "the first process must have been replaced");
+                            confirmInterrupted.run();
                             assertTrue(Instant.now().isBefore(viewers.get(A).deadline));
                             replayed = true;
+                            send(tx, 204);
+                        }
+                        case "/stage/ack" -> {
+                            assertEquals(-1, tx.getRequestBody().read());
+                            assertTrue(replayed && !acknowledged);
+                            long thirdWorker = runWorker("ack-absent");
+                            assertNotEquals(firstWorker, thirdWorker);
+                            assertNotEquals(secondWorker, thirdWorker);
+                            confirmAcknowledged.run();
+                            acknowledged = true;
                             send(tx, 204);
                         }
                         default -> send(tx, 404);
@@ -344,7 +371,7 @@ class StudioGatewayRevocationPostgresTest {
             var request = identity(member, retry ? 1 : 0);
             var ref = reads.readSceneVideoSource(request, SCREEN, VERSION);
             if (retry && ref.isEmpty()) {
-                assertTrue(replayed);
+                assertTrue(acknowledged);
                 denied = true;
                 send(tx, 403);
                 return;
@@ -359,7 +386,7 @@ class StudioGatewayRevocationPostgresTest {
                 peers.close(TENANT, peer.peerId());
                 throw new IllegalStateException("Playback permission changed");
             }
-            viewers.put(member, new Viewer(deadline));
+            viewers.put(member, new Viewer(peer.peerId(), deadline));
             var answer = peer.answer().getBytes(StandardCharsets.UTF_8);
             tx.getResponseHeaders().set("Content-Type", "application/sdp");
             tx.sendResponseHeaders(201, answer.length);
@@ -410,6 +437,6 @@ class StudioGatewayRevocationPostgresTest {
         }
     }
 
-    private record Viewer(Instant deadline) {}
+    private record Viewer(UUID peerId, Instant deadline) {}
 
 }
