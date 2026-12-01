@@ -25,6 +25,7 @@ create table public.audit_event(
 \ir ../../backend/src/main/resources/db/migration/V40__studio_published_versions.sql
 \ir ../../backend/src/main/resources/db/migration/V41__studio_scene_video_bindings.sql
 \ir ../../backend/src/main/resources/db/migration/V42__studio_video_revocations.sql
+\ir ../../backend/src/main/resources/db/migration/V43__studio_video_peer_inventory.sql
 insert into public.tenant values ('10000000-0000-4000-8000-000000000001'), ('20000000-0000-4000-8000-000000000001');
 insert into public.tenant_member values
  ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000002','ACTIVE',0),
@@ -80,4 +81,8 @@ grant select, insert on public.studio_video_revocation to msf_studio_auth_fixtur
 create role msf_studio_auth_fixture_replay nologin nosuperuser nobypassrls;
 grant select, delete on public.studio_video_revocation to msf_studio_auth_fixture_replay;
 grant update(attempts, next_attempt_at) on public.studio_video_revocation to msf_studio_auth_fixture_replay;
+create role msf_studio_auth_fixture_peer nologin nosuperuser nobypassrls;
+grant select, insert on public.studio_video_peer_fence, public.studio_video_peer to msf_studio_auth_fixture_peer;
+grant update(cutoff_epoch) on public.studio_video_peer_fence to msf_studio_auth_fixture_peer;
+grant update(closing), delete on public.studio_video_peer to msf_studio_auth_fixture_peer;
 commit;
