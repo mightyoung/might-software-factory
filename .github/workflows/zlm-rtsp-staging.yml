@@ -70,7 +70,7 @@ jobs:
       - name: Decode two real streams and close only the selected viewer
         if: matrix.mode == 'zlm'
         run: node tools/rtsp-staging.mjs --zlm "$RUNNER_TEMP/msf-zlm-public.mp4"
-      - name: Verify isolated viewer deadline recovery before and after expiry
+      - name: Verify isolated deadline recovery and abandoned allocation cleanup
         if: matrix.mode == 'gowvp'
         run: |
           for mode in restart-before restart-after; do
