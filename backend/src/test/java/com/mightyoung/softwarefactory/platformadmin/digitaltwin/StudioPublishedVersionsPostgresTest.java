@@ -135,7 +135,7 @@ class StudioPublishedVersionsPostgresTest {
 
     @Test void standaloneVideoRequiresExactGeometryAndBothGrantsOnRestrictedConnection() {
         String screen = "scene-video-floor";
-        var playerA = request(A, 5);
+        var playerA = request(A, 8);
         var playerB = request(B, 2);
         var memberA = playerA.context().memberId();
         var memberB = playerB.context().memberId();
@@ -143,6 +143,8 @@ class StudioPublishedVersionsPostgresTest {
         var sourceV2 = "vid_" + "c".repeat(32);
         var sourceB = "vid_" + "b".repeat(32);
 
+        // This case advances the player's epoch; do not share that mutable member with other fixtures.
+        jdbc.update("insert into public.tenant_member(tenant_id,id,status,auth_epoch) values (?,?,'ACTIVE',0)", A, memberA);
         for (var tenant : List.of(A, B)) {
             jdbc.update("insert into public.studio_screen(tenant_id,screen_key) values (?,?)", tenant, screen);
         }
