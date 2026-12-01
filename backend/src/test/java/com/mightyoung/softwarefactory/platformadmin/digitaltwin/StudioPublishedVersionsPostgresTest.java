@@ -129,6 +129,96 @@ class StudioPublishedVersionsPostgresTest {
         assertEquals("23514", ((java.sql.SQLException) badDigest.getMostSpecificCause()).getSQLState());
     }
 
+    @Test void standaloneVideoRequiresExactGeometryAndBothGrantsOnRestrictedConnection() {
+        String screen = "scene-video-floor";
+        var playerA = request(A, 5);
+        var playerB = request(B, 2);
+        var memberA = playerA.context().memberId();
+        var memberB = playerB.context().memberId();
+        var sourceA = "vid_" + "a".repeat(32);
+        var sourceV2 = "vid_" + "c".repeat(32);
+        var sourceB = "vid_" + "b".repeat(32);
+
+        for (var tenant : List.of(A, B)) {
+            jdbc.update("insert into public.studio_screen(tenant_id,screen_key) values (?,?)", tenant, screen);
+        }
+        jdbc.update("insert into public.studio_screen_player_reader(tenant_id,screen_key,member_id) values (?,?,?)", A, screen, memberA);
+        jdbc.update("insert into public.studio_screen_player_reader(tenant_id,screen_key,member_id) values (?,?,?)", B, screen, memberB);
+        seedVideoVersion(A, screen, 1L, "floor");
+        seedVideoVersion(A, screen, 2L, "upright");
+        seedVideoVersion(A, screen, 3L, "floor");
+        seedVideoVersion(A, screen, 4L, null);
+        seedVideoVersion(B, screen, 1L, "floor");
+
+        String register = "insert into public.studio_video_source(tenant_id,source_ref) values (?,?)";
+        jdbc.update(register, A, sourceA);
+        jdbc.update(register, A, sourceV2);
+        jdbc.update(register, B, sourceB);
+        String grant = "insert into public.studio_video_source_reader(tenant_id,source_ref,member_id) values (?,?,?)";
+        jdbc.update(grant, A, sourceA, memberA);
+        jdbc.update(grant, B, sourceB, memberB);
+        jdbc.update(grant, A, sourceA, request(A, 4).context().memberId()); // Source alone is insufficient.
+        String bind = "insert into public.studio_scene_video_binding(tenant_id,screen_key,version,source_ref) values (?,?,?,?)";
+        jdbc.update(bind, A, screen, 1L, sourceA);
+        jdbc.update(bind, A, screen, 2L, sourceV2);
+        jdbc.update(bind, A, screen, 4L, sourceA);
+        jdbc.update(bind, B, screen, 1L, sourceB);
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> jdbc.update(bind, A, screen, 3L, sourceB)); // B-only source cannot be bound by A.
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> jdbc.update(bind, A, screen, 5L, sourceA)); // No exact publication.
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> jdbc.update("update public.studio_scene_video_binding set source_ref=? where tenant_id=? and screen_key=? and version=1",
+                        sourceV2, A, screen)); // Never rewrite a published binding.
+
+        var restricted = new DriverManagerDataSource(source.getUrl() + "?options=-c%20role%3Dmsf_studio_auth_fixture_writer",
+                "postgres", System.getenv("PGPASSWORD"));
+        var restrictedJdbc = new JdbcTemplate(restricted);
+        var restrictedTransactions = new DataSourceTransactionManager(restricted);
+        var reads = new StudioPlayerReads(restricted,
+                new ManagedSessionSensitiveSecurityTransaction(restricted, restrictedTransactions, new PostgresAuthorizationWriteGuard(restricted)), human);
+        assertEquals("msf_studio_auth_fixture_writer", restrictedJdbc.queryForObject("select current_user", String.class));
+        assertEquals(0, restrictedJdbc.queryForObject("select count(*) from public.studio_scene_video_binding", Integer.class));
+        new TransactionTemplate(restrictedTransactions).executeWithoutResult(status -> {
+            restrictedJdbc.queryForObject("select set_config('app.tenant_id',?,true)", String.class, A.toString());
+            assertEquals(0, restrictedJdbc.queryForObject("select count(*) from public.studio_video_source where tenant_id=?", Integer.class, B));
+            assertEquals(0, restrictedJdbc.queryForObject("select count(*) from public.studio_video_source_reader where tenant_id=?", Integer.class, B));
+            assertEquals(0, restrictedJdbc.queryForObject("select count(*) from public.studio_scene_video_binding where tenant_id=?", Integer.class, B));
+            assertThrows(SessionSensitiveException.class, () -> reads.readSceneVideoSource(playerA, screen, 1L));
+        });
+
+        assertEquals(Optional.of(sourceA), reads.readSceneVideoSource(playerA, screen, 1L));
+        assertEquals(Optional.of(sourceB), reads.readSceneVideoSource(playerB, screen, 1L));
+        assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 2L)); // Missing source grant.
+        assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 3L)); // Missing binding.
+        assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 4L)); // Missing geometry.
+        assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 5L)); // Missing publication.
+        assertThrows(Forbidden.class, () -> reads.readSceneVideoSource(request(A, 4), screen, 1L));
+        assertThrows(StudioPlayerPublication.InvalidVersion.class, () -> reads.readSceneVideoSource(playerA, screen, 0L));
+
+        jdbc.update(grant, A, sourceV2, memberA);
+        assertEquals(Optional.of(sourceV2), reads.readSceneVideoSource(playerA, screen, 2L));
+        jdbc.update("update public.studio_video_source set retired_at=now() where tenant_id=? and source_ref=?", A, sourceV2);
+        assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 2L));
+        jdbc.update("delete from public.studio_video_source_reader where tenant_id=? and source_ref=? and member_id=?", A, sourceA, memberA);
+        assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 1L));
+        assertEquals(Optional.of(sourceB), reads.readSceneVideoSource(playerB, screen, 1L));
+        jdbc.update("update public.studio_screen set retired_at=now() where tenant_id=? and screen_key=?", B, screen);
+        assertThrows(Forbidden.class, () -> reads.readSceneVideoSource(playerB, screen, 1L));
+    }
+
+    private void seedVideoVersion(UUID tenant, String screen, long version, String mode) {
+        var json = new String(draft(screen, 2), StandardCharsets.UTF_8).stripTrailing();
+        if (mode != null) {
+            json = json.substring(0, json.length() - 1) + """
+                    ,"sceneVideoPlacement":{"mode":"%s","x":0,"y":%d,"z":0,"width":2,"height":1,"yaw":0}}
+                    """.formatted(mode, "floor".equals(mode) ? 0 : 1);
+        }
+        var decoded = StudioDraftDecoder.decode(json.getBytes(StandardCharsets.UTF_8));
+        jdbc.update(StudioPublishedVersions.INSERT_SQL, tenant, screen, version,
+                decoded.facts().canonicalSha256(), decoded.canonicalBytes());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void concurrentFirstPublishUsesOnlyCommittedHead(boolean commitFirst) throws Exception {

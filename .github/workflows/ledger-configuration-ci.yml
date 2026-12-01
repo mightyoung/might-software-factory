@@ -73,6 +73,7 @@ jobs:
           docker cp "$migration/V38__studio_scoped_authorization.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
           docker cp "$migration/V39__studio_access_managers.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
           docker cp "$migration/V40__studio_published_versions.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
+          docker cp "$migration/V41__studio_scene_video_bindings.sql" "$FIXTURE_CONTAINER:$fixture/$migration/"
           docker cp "$probe/verify-pg18.sql" "$FIXTURE_CONTAINER:$fixture/$probe/"
           docker exec --env PGPASSWORD "$FIXTURE_CONTAINER" psql -X -h 127.0.0.1 -U postgres -d msf_studio_auth_test -f "$fixture/$probe/verify-pg18.sql"
           docker cp "$probe/prepare-access-changes-pg18.sql" "$FIXTURE_CONTAINER:$fixture/$probe/"

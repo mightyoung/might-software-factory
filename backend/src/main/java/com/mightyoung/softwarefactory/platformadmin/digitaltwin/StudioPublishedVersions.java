@@ -50,6 +50,16 @@ final class StudioPublishedVersions {
              where tenant_id=? and screen_key=? and version=?
             """;
 
+    private static final String SCENE_VIDEO_SQL = """
+            select b.source_ref, p.canonical_sha256, p.canonical_bytes
+            from public.studio_scene_video_binding b
+            join public.studio_publication p
+              on p.tenant_id=b.tenant_id and p.screen_key=b.screen_key and p.version=b.version
+            join public.studio_video_source s on s.tenant_id=b.tenant_id and s.source_ref=b.source_ref
+            join public.studio_video_source_reader r on r.tenant_id=s.tenant_id and r.source_ref=s.source_ref
+            where b.tenant_id=? and b.screen_key=? and b.version=? and r.member_id=? and s.retired_at is null
+            """;
+
     private final DataSource source;
     private final HumanSessionAuthorityTransaction boundaries;
     private final StudioScopedAuthorization authorization;
@@ -129,6 +139,25 @@ final class StudioPublishedVersions {
                     return Optional.of(published);
                 }
             })).read(caller, target, version);
+        });
+    }
+
+    Optional<String> sceneVideoSource(CapturedHumanRequest request, HumanSessionAuthorityTransaction.ReadBoundary proof,
+                                      Target target, long version) {
+        return inBoundary(connection -> boundaries.requireRead(request, proof, source, connection), lease -> {
+            authorization.requireRead(request, proof, target);
+            if (version < 1) throw new StudioPlayerPublication.InvalidVersion();
+            return sql(() -> {
+                try (var statement = prepare(lease, SCENE_VIDEO_SQL, target.tenantId(), target.screenKey(),
+                        version, request.context().memberId()); var rows = statement.executeQuery()) {
+                    if (!rows.next()) return Optional.empty();
+                    var reference = rows.getString(1);
+                    var publication = new StudioPlayerPublication.Published(target, version, rows.getString(2), rows.getBytes(3));
+                    if (rows.next()) throw SessionSensitiveException.unavailable();
+                    var draft = StudioPlayerPublication.verifiedDraft(target, version, publication);
+                    return draft.hasSceneVideoPlacement() ? Optional.of(reference) : Optional.empty();
+                }
+            });
         });
     }
 

@@ -23,6 +23,7 @@ create table public.audit_event(
 \ir ../../backend/src/main/resources/db/migration/V38__studio_scoped_authorization.sql
 \ir ../../backend/src/main/resources/db/migration/V39__studio_access_managers.sql
 \ir ../../backend/src/main/resources/db/migration/V40__studio_published_versions.sql
+\ir ../../backend/src/main/resources/db/migration/V41__studio_scene_video_bindings.sql
 insert into public.tenant values ('10000000-0000-4000-8000-000000000001'), ('20000000-0000-4000-8000-000000000001');
 insert into public.tenant_member values
  ('10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000002','ACTIVE',0),
@@ -71,5 +72,6 @@ grant select, insert, delete on public.studio_tenant_scene_admin, public.studio_
 grant insert(tenant_id,screen_key), update(retired_at) on public.studio_screen to msf_studio_auth_fixture_writer;
 grant update(auth_epoch) on public.tenant_member to msf_studio_auth_fixture_writer;
 grant select, insert on public.studio_publication to msf_studio_auth_fixture_writer;
+grant select on public.studio_video_source, public.studio_video_source_reader, public.studio_scene_video_binding to msf_studio_auth_fixture_writer;
 grant insert on public.audit_event to msf_studio_auth_fixture_writer;
 commit;
