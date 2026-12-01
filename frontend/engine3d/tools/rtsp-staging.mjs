@@ -82,6 +82,8 @@ const request = (url, options = {}) => fetch(url, { redirect: "error",
   signal: AbortSignal.any([cancelled.signal, AbortSignal.timeout(7000)]), ...options });
 const bridgePost = (path, body, type) => request(bridgeOrigin + path, {
   method: "POST", body, headers: { Authorization: "Bearer " + bridgeKey, ...(type ? { "Content-Type": type } : {}) },
+  ...(["/stage/commit", "/stage/replay"].includes(path)
+    ? { signal: AbortSignal.any([cancelled.signal, AbortSignal.timeout(15000)]) } : {}),
 });
 const brokerStatus = (resource, options = {}) => request(api + "/v3/" + resource, { headers: adminHeaders, ...options });
 const sessionPath = id => "webrtc/sessions/get/" + id;
@@ -389,24 +391,31 @@ paths:
   }
   const floor = await provePlane(av, "floor"), upright = await provePlane(bv, "upright");
   const pairedScreens = evidenceDir ? [floor.image, upright.image] : null;
-  let rollbackDeltas;
-  if (bridge) {
-    stage = "Studio rollback";
-    assert.equal((await bridgePost("/stage/rollback")).status, 204, "Studio rollback failed");
+  async function measureBoth(label) {
     const [x0, y0] = await Promise.all([stats(a.page), stats(b.page)]);
     await sleep(2200, undefined, { signal: cancelled.signal });
     const [x1, y1] = await Promise.all([stats(a.page), stats(b.page)]);
-    assert.ok([x0, y0, x1, y1].every(v => v.sampled), "rollback counters unavailable");
-    rollbackDeltas = { a: x1.frames - x0.frames, b: y1.frames - y0.frames };
-    assert.ok(rollbackDeltas.a >= 10 && rollbackDeltas.b >= 10, "rollback interrupted playback");
-    assert.ok(await ingest(), "rollback interrupted shared RTSP ingest");
+    assert.ok([x0, y0, x1, y1].every(v => v.sampled), label + " counters unavailable");
+    const deltas = { a: x1.frames - x0.frames, b: y1.frames - y0.frames };
+    assert.ok(deltas.a >= 10 && deltas.b >= 10, label + " interrupted playback");
+    assert.ok(await ingest(), label + " interrupted shared RTSP ingest");
+    return deltas;
   }
-  stage = "isolated revocation";
+  let rollbackDeltas, pendingDeltas;
+  if (bridge) {
+    stage = "Studio rollback";
+    assert.equal((await bridgePost("/stage/rollback")).status, 204, "Studio rollback failed");
+    rollbackDeltas = await measureBoth("rollback");
+    stage = "Studio commit and pending replay";
+    assert.equal((await bridgePost("/stage/commit")).status, 204, "Studio commit did not confirm pending replay");
+    pendingDeltas = await measureBoth("pending replay");
+  }
+  stage = bridge ? "Studio replacement process replay" : "isolated revocation";
   const clock = Date.now();
   let revokeStatus;
   if (bridge) {
-    revokeStatus = (await bridgePost("/stage/commit")).status;
-    assert.equal(revokeStatus, 204, "Studio commit did not confirm A gateway removal");
+    revokeStatus = (await bridgePost("/stage/replay")).status;
+    assert.equal(revokeStatus, 204, "Studio replacement replay did not confirm A gateway removal");
   } else {
     a.allowed = false;
     const deleteA = () => request(a.deleteUrl, { method: "DELETE" });
@@ -446,7 +455,7 @@ paths:
     twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
     removedMs, observationMs: Date.now() - clock, revokeStatus, retryStatus: denied,
-    ...(bridge ? { backendGrantTransaction: true, rollbackDeltas } : {}),
+    ...(bridge ? { backendGrantTransaction: true, replayProcessReplaced: true, rollbackDeltas, pendingDeltas } : {}),
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
     bDelta: b1.frames - b0.frames, ingestReady: true };
   if (pairedScreens) {

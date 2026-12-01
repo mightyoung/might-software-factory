@@ -4,7 +4,7 @@ on:
     paths:
       - .github/workflows/zlm-rtsp-staging.yml
       - 'backend/src/main/java/com/mightyoung/softwarefactory/platformadmin/digitaltwin/**'
-      - backend/src/test/java/com/mightyoung/softwarefactory/platformadmin/digitaltwin/StudioGatewayRevocationPostgresTest.java
+      - 'backend/src/test/java/com/mightyoung/softwarefactory/platformadmin/digitaltwin/StudioGateway*.java'
       - 'backend/src/main/resources/db/migration/V3[89]__studio*'
       - 'backend/src/main/resources/db/migration/V4[0123]__studio*'
       - tools/studio-authorization/prepare-access-changes-pg18.sql
@@ -76,7 +76,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Verify MSF rollback and commit against real GoWVP viewers
+      - name: Verify committed revocation after replay JVM replacement against real GoWVP
         if: matrix.mode == 'gowvp'
         working-directory: .
         env:
@@ -95,4 +95,4 @@ jobs:
           docker cp "$probe/prepare-access-changes-pg18.sql" "$FIXTURE_CONTAINER:$fixture/$probe/"
           docker exec --env PGPASSWORD "$FIXTURE_CONTAINER" psql -X -h 127.0.0.1 -U postgres -d msf_studio_auth_test -f "$fixture/$probe/prepare-access-changes-pg18.sql"
           export MSF_STUDIO_STAGE_CLIP="$RUNNER_TEMP/msf-zlm-public.mp4"
-          ./mvnw -B -ntp -pl backend test -Dtest=StudioGatewayRevocationPostgresTest
+          ./mvnw -B -ntp -pl backend test -Dtest=StudioGatewayRevocationPostgresTest,StudioGatewayMappingTest
