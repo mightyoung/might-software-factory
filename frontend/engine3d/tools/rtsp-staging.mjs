@@ -22,6 +22,17 @@ if (process.argv.length < 4 || process.argv.length > 5 || (!useZlm && !isAbsolut
   console.error("usage: node tools/rtsp-staging.mjs /absolute/mediamtx|--zlm|--gowvp /absolute/test-video.mp4 [/absolute/new-evidence-dir]");
   process.exit(2);
 }
+const bridgeOrigin = process.env.MSF_STUDIO_STAGE_ORIGIN;
+const bridgeKey = process.env.MSF_STUDIO_STAGE_KEY;
+// Keep the capability in this process; spawned gateway and Chromium processes do not need it.
+delete process.env.MSF_STUDIO_STAGE_ORIGIN;
+delete process.env.MSF_STUDIO_STAGE_KEY;
+const bridge = bridgeOrigin !== undefined || bridgeKey !== undefined;
+if (bridge && (!useGoWvp || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(bridgeOrigin ?? "") ||
+    Number(bridgeOrigin.split(":").at(-1)) > 65535 || !/^[a-f0-9]{64}$/.test(bridgeKey ?? ""))) {
+  console.error("Invalid Studio loopback bridge configuration");
+  process.exit(2);
+}
 const binary = useZlm ? null : await realpath(binArg), clip = await realpath(clipArg);
 if (binary) assert.equal(execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 5000 }).trim(), "v1.21.3");
 const media = "http://127.0.0.1:18889", api = "http://127.0.0.1:18897";
@@ -69,6 +80,9 @@ const active = () => {
 };
 const request = (url, options = {}) => fetch(url, { redirect: "error",
   signal: AbortSignal.any([cancelled.signal, AbortSignal.timeout(7000)]), ...options });
+const bridgePost = (path, body, type) => request(bridgeOrigin + path, {
+  method: "POST", body, headers: { Authorization: "Bearer " + bridgeKey, ...(type ? { "Content-Type": type } : {}) },
+});
 const brokerStatus = (resource, options = {}) => request(api + "/v3/" + resource, { headers: adminHeaders, ...options });
 const sessionPath = id => "webrtc/sessions/get/" + id;
 const safeUUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -282,6 +296,11 @@ paths:
   if (!useGoWvp) await until(ingest, "RTSP ingest");
   const whep = media + (useZlm ? "/index/api/whep?" + new URLSearchParams({ app: streamApp, stream: streamName }) :
     "/" + path + "/whep");
+  if (bridge) {
+    stage = "Studio bridge configuration";
+    assert.equal((await bridgePost("/stage/config", streamApp + "/" + streamName, "text/plain")).status, 204,
+      "Studio bridge refused the owned stream");
+  }
   stage = "live browsers";
   const root = fileURLToPath(new URL("../", import.meta.url));
   vite = await createServer({ configFile: false, root, cacheDir: join(scratch, "vite"),
@@ -291,7 +310,7 @@ paths:
   chrome = await chromium.launch({ channel: "chrome", timeout: 25000, args: ["--use-gl=angle", "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader", "--autoplay-policy=no-user-gesture-required"] });
   active();
-  async function viewer(mode) {
+  async function viewer(mode, member) {
     const page = await chrome.newPage({ viewport: { width: 685, height: 480 } });
     const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false, whepStatus: null };
     await page.route("**/*", async route => {
@@ -301,11 +320,20 @@ paths:
       if (route.request().method() !== "POST" || u.searchParams.size !== 1 || u.searchParams.get("version") !== version) {
         await route.fulfill({ status: 400 }); return;
       }
-      if (!viewer.allowed) { await route.fulfill({ status: 403 }); return; }
+      if (!bridge && !viewer.allowed) { await route.fulfill({ status: 403 }); return; }
       const body = route.request().postData();
-      if (!body || body.length > 65536 || viewer.id || viewer.opening) { await route.fulfill({ status: 400 }); return; }
+      if (!body || body.length > 65536 || (!bridge && viewer.id) || viewer.opening) { await route.fulfill({ status: 400 }); return; }
       viewer.opening = true;
       try {
+        if (bridge) {
+          const response = await bridgePost("/stage/" + member + "/offer", body, "application/sdp");
+          viewer.whepStatus = response.status;
+          if (response.status !== 201) {
+            await route.fulfill({ status: response.status === 403 ? 403 : 502 }); return;
+          }
+          await route.fulfill({ status: 201, contentType: "application/sdp", body: await response.text() });
+          return;
+        }
         const headers = { "Content-Type": "application/sdp" };
         if (!useZlm) headers.Authorization = basic("testreader", reader);
         const response = await request(whep, { method: "POST", body, headers });
@@ -332,19 +360,19 @@ paths:
     return { viewer, before };
   }
   stage = "floor viewer";
-  const av = await viewer("floor");
+  const av = await viewer("floor", "a");
   stage = "upright viewer";
-  const bv = await viewer("upright");
+  const bv = await viewer("upright", "b");
   const a = av.viewer, b = bv.viewer;
   stage = "dual decode";
   const bothMs = await until(async () => {
     const [x, y] = await Promise.all([stats(a.page), stats(b.page)]);
     viewerProbe = [a, b].map((v, index) => ({
-      whepStatus: v.whepStatus, returnedDistinctResource: !!v.id,
+      whepStatus: v.whepStatus, ...(!bridge ? { returnedDistinctResource: !!v.id } : {}),
       frames: (index ? y : x).frames, udp: (index ? y : x).ice === "udp",
       playing: (index ? y : x).state === "playing",
     }));
-    return a.id && b.id && a.id !== b.id && [x, y].every(z => z.frames > 10 && z.ice === "udp" && z.state === "playing");
+    return (bridge ? a.whepStatus === 201 && b.whepStatus === 201 : a.id && b.id && a.id !== b.id) && [x, y].every(z => z.frames > 10 && z.ice === "udp" && z.state === "playing");
   }, "two independently decoded live streams");
   // Chrome can suspend drawing in a background tab even while its WebRTC receiver decodes.
   // Bring each receiver to the foreground and wait for real pixels rather than sampling one early frame.
@@ -361,14 +389,33 @@ paths:
   }
   const floor = await provePlane(av, "floor"), upright = await provePlane(bv, "upright");
   const pairedScreens = evidenceDir ? [floor.image, upright.image] : null;
+  let rollbackDeltas;
+  if (bridge) {
+    stage = "Studio rollback";
+    assert.equal((await bridgePost("/stage/rollback")).status, 204, "Studio rollback failed");
+    const [x0, y0] = await Promise.all([stats(a.page), stats(b.page)]);
+    await sleep(2200, undefined, { signal: cancelled.signal });
+    const [x1, y1] = await Promise.all([stats(a.page), stats(b.page)]);
+    assert.ok([x0, y0, x1, y1].every(v => v.sampled), "rollback counters unavailable");
+    rollbackDeltas = { a: x1.frames - x0.frames, b: y1.frames - y0.frames };
+    assert.ok(rollbackDeltas.a >= 10 && rollbackDeltas.b >= 10, "rollback interrupted playback");
+    assert.ok(await ingest(), "rollback interrupted shared RTSP ingest");
+  }
   stage = "isolated revocation";
-  a.allowed = false;
   const clock = Date.now();
-  const deleteA = () => request(a.deleteUrl, { method: "DELETE" });
-  const kick = useZlm ? await deleteA() : await brokerStatus("webrtc/sessions/kick/" + a.id, { method: "POST" });
-  assert.equal(kick.status, 200, "gateway did not close A");
-  await until(async () => (useZlm ? await deleteA() : await brokerStatus(sessionPath(a.id))).status === 404,
-    "A gateway removal");
+  let revokeStatus;
+  if (bridge) {
+    revokeStatus = (await bridgePost("/stage/commit")).status;
+    assert.equal(revokeStatus, 204, "Studio commit did not confirm A gateway removal");
+  } else {
+    a.allowed = false;
+    const deleteA = () => request(a.deleteUrl, { method: "DELETE" });
+    const kick = useZlm ? await deleteA() : await brokerStatus("webrtc/sessions/kick/" + a.id, { method: "POST" });
+    revokeStatus = kick.status;
+    assert.equal(revokeStatus, 200, "gateway did not close A");
+    await until(async () => (useZlm ? await deleteA() : await brokerStatus(sessionPath(a.id))).status === 404,
+      "A gateway removal");
+  }
   const removedMs = Date.now() - clock;
   const denied = await a.page.evaluate(v => window.rtspFixture.retry(v), version);
   assert.equal(denied, 403);
@@ -376,8 +423,8 @@ paths:
   const [a0, b0] = await Promise.all([stats(a.page), stats(b.page)]);
   await sleep(2200, undefined, { signal: cancelled.signal });
   const [a1, b1] = await Promise.all([stats(a.page), stats(b.page)]);
-  assert.ok(a0.closed || a0.sampled, "first A counter unavailable without peer closure");
-  assert.ok(a1.closed || a1.sampled, "second A counter unavailable without peer closure");
+  assert.ok(a0.sampled || (!bridge && a0.closed), "first A counter unavailable");
+  assert.ok(a1.sampled || (!bridge && a1.closed), "second A counter unavailable");
   assert.ok(b0.sampled && b1.sampled, "B counters unavailable");
   assert.equal(a1.frames - a0.frames, 0, "revoked browser still decoding");
   assert.ok(b1.frames - b0.frames >= 10, "other viewer stopped decoding");
@@ -398,7 +445,8 @@ paths:
   const report = { gateway: useGoWvp ? gowvpImage : useZlm ? zlmImage : "MediaMTX v1.21.3", ...control,
     twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
-    removedMs, observationMs: Date.now() - clock, revokeStatus: kick.status, retryStatus: denied,
+    removedMs, observationMs: Date.now() - clock, revokeStatus, retryStatus: denied,
+    ...(bridge ? { backendGrantTransaction: true, rollbackDeltas } : {}),
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
     bDelta: b1.frames - b0.frames, ingestReady: true };
   if (pairedScreens) {
