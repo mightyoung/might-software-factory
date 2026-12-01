@@ -126,7 +126,11 @@ try {
   stage = "owned gateway startup";
   if (useZlm) {
     zlm = await prepareZlm(scratch, admin);
-    child("docker", zlm.args, "loopback ZLMediaKit container");
+    stage = "owned ZLMediaKit container creation";
+    const args = zlm.create();
+    active();
+    stage = "owned gateway startup";
+    child("docker", args, "loopback ZLMediaKit container");
     await until(() => zlm.ready(), "owned ZLMediaKit port bind");
   } else {
     const configuration = join(scratch, "gateway.yml");
@@ -296,7 +300,9 @@ paths:
 } catch (failure) {
   // No SDP, session IDs, authentication data or absolute file paths in the receipt.
   console.error("RTSP staging failed at " + stage + (failure instanceof assert.AssertionError ? ": " + failure.message : " (" + (failure?.name ?? "unknown") + (failure?.code === "ENOSPC" ? " ENOSPC" : "") + ")"));
-  if (zlm && stage === "owned gateway startup") console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
+  if (zlm && (stage === "owned gateway startup" || stage === "owned ZLMediaKit container creation")) {
+    console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
+  }
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
   await chrome?.close().catch(() => {});

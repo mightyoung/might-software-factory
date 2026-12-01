@@ -1,6 +1,7 @@
 /** Private helper for the opt-in, loopback-only RTSP acceptance. */
 import { execFileSync } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export const zlmImage = "zlmediakit/zlmediakit@sha256:6a1189ea2af2df66af3519bb984a0f7c146dc9cdac2a51ade3d7347aa27cd685";
@@ -25,7 +26,10 @@ export function zlmDeleteLocation(origin, location) {
 
 export async function prepareZlm(scratch, secret) {
   const config = join(scratch, "zlm.ini");
-  const cidfile = join(scratch, "zlm.cid");
+  const owner = randomBytes(16).toString("hex");
+  const name = "msf-zlm-" + owner;
+  const containerId = /^[0-9a-f]{64}$/;
+  let ownedId;
   await writeFile(config, `[api]
 apiDebug=0
 secret=${secret}
@@ -57,31 +61,34 @@ port=0
 enable_hls=0
 enable_mp4=0
 `, { mode: 0o444 });
-  const id = async () => {
-    try {
-      const value = (await readFile(cidfile, "utf8")).trim();
-      if (!/^[0-9a-f]{64}$/.test(value)) throw new Error("Invalid owned container ID");
-      return value;
-    } catch (failure) { if (failure.code === "ENOENT") return null; throw failure; }
-  };
   function docker(...args) {
     return execFileSync("docker", [dockerSocket, ...args], { encoding: "utf8", timeout: 4500,
       stdio: ["ignore", "pipe", "ignore"] }).trim();
   }
+  function recoverOwnedId() {
+    const listed = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/" + name + "$",
+      "--filter", "label=msf.staging-owner=" + owner);
+    if (listed && !containerId.test(listed)) throw new Error("Invalid owned container ID");
+    return listed;
+  }
   return {
-    args: [dockerSocket, "run", "--rm", "--pull=never", "--platform=linux/amd64", "--cidfile", cidfile,
-      "--cap-drop=ALL", "--security-opt=no-new-privileges", "--memory=512m", "--pids-limit=96",
-      "-p", "127.0.0.1:18889:18889/tcp", "-p", "127.0.0.1:18854:18854/tcp", "-p", "127.0.0.1:18890:18890/udp",
-      "--mount", "type=bind,src=" + config + ",dst=/run/msf-stage.ini,readonly",
-      "--entrypoint", "/opt/media/bin/MediaServer", zlmImage, "-c", "/run/msf-stage.ini"],
-    async ready() {
-      const owned = await id();
-      if (!owned) return false;
-      try { return docker("inspect", "--format", "{{.State.Running}}", owned) === "true"; } catch { return false; }
+    create() {
+      const value = docker("create", "--name", name, "--label", "msf.staging-owner=" + owner,
+        "--pull=never", "--platform=linux/amd64", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--memory=512m", "--pids-limit=96", "-p", "127.0.0.1:18889:18889/tcp",
+        "-p", "127.0.0.1:18854:18854/tcp", "-p", "127.0.0.1:18890:18890/udp",
+        "--mount", "type=bind,src=" + config + ",dst=/run/msf-stage.ini,readonly",
+        "--entrypoint", "/opt/media/bin/MediaServer", zlmImage, "-c", "/run/msf-stage.ini");
+      if (!containerId.test(value)) throw new Error("Invalid owned container ID");
+      ownedId = value;
+      return [dockerSocket, "start", "--attach", ownedId];
+    },
+    ready() {
+      try { return docker("inspect", "--format", "{{.State.Running}}", ownedId) === "true"; } catch { return false; }
     },
     async diagnostics() {
       try {
-        const owned = await id();
+        const owned = ownedId || recoverOwnedId();
         if (!owned) return { owned: false };
         const log = docker("logs", "--tail", "60", owned);
         return { owned: true, running: docker("inspect", "--format", "{{.State.Running}}", owned) === "true",
@@ -91,8 +98,8 @@ enable_mp4=0
           reportsBindFailure: /address in use|failed to bind/i.test(log) };
       } catch { return { transportDiagnosticsAvailable: false }; }
     },
-    async cleanup() {
-      const owned = await id();
+    cleanup() {
+      const owned = ownedId || recoverOwnedId();
       if (!owned) return;
       try {
         docker("rm", "-f", owned);
