@@ -96,10 +96,14 @@ interface AppShellProps {
   children: ReactNode;
 }
 
+function menuContainsPath(nodes: readonly MenuNode[], path: string): boolean {
+  return nodes.some(node => node.children ? menuContainsPath(node.children, path) : node.path === path);
+}
+
 function NavGroup({ node, tenantId, currentRest }: { node: MenuNode; tenantId: string; currentRest: string }) {
   const [open, setOpen] = useState(true);
   const children = node.children ?? [];
-  const isCurrentGroup = children.some((child) => child.path === currentRest);
+  const isCurrentGroup = menuContainsPath(children, currentRest);
   const icon = node.icon ? ICON_GLYPH[node.icon] : null;
 
   return (
@@ -117,7 +121,7 @@ function NavGroup({ node, tenantId, currentRest }: { node: MenuNode; tenantId: s
       {open && (
         <div className="nav-children">
           {children.map((child) => (
-            <NavLeaf key={child.id} node={child} tenantId={tenantId} currentRest={currentRest} nested />
+            <NavItem key={child.id} node={child} tenantId={tenantId} currentRest={currentRest} nested />
           ))}
         </div>
       )}
@@ -125,7 +129,7 @@ function NavGroup({ node, tenantId, currentRest }: { node: MenuNode; tenantId: s
   );
 }
 
-function NavLeaf({
+function NavItem({
   node,
   tenantId,
   currentRest,
@@ -136,6 +140,7 @@ function NavLeaf({
   currentRest: string;
   nested?: boolean;
 }) {
+  if (node.children) return <NavGroup node={node} tenantId={tenantId} currentRest={currentRest} />;
   if (!node.path) return null;
   const current = currentRest === node.path;
   const icon = node.icon ? ICON_GLYPH[node.icon] : null;
@@ -173,13 +178,9 @@ function Sidebar({
         <>
           <div className="sidebar-title">{menu.menu.title}</div>
           <nav aria-label={`${menu.menu.title}导航`}>
-            {visibleMenuNodes(menu.menu.nodes, session).map((node) =>
-              node.children ? (
-                <NavGroup key={node.id} node={node} tenantId={session.tenant.id} currentRest={currentRest} />
-              ) : (
-                <NavLeaf key={node.id} node={node} tenantId={session.tenant.id} currentRest={currentRest} />
-              ),
-            )}
+            {visibleMenuNodes(menu.menu.nodes, session).map((node) => (
+              <NavItem key={node.id} node={node} tenantId={session.tenant.id} currentRest={currentRest} />
+            ))}
           </nav>
         </>
       ) : menu.status === "error" ? (
