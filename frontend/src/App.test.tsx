@@ -135,7 +135,7 @@ describe("已登录时的应用路由与导航", () => {
     }
   });
 
-  it("renders every authorized sidebar level and marks the active leaf", async () => {
+  it("renders authorized nested sidebar and quick navigation destinations", async () => {
     const adapter = createSyntheticSessionAdapter({ signedInAs: "demo.safety" });
     const loadMenu = vi.fn<SessionAdapter["loadMenu"]>().mockResolvedValue({
       applicationId: "safety", title: "嵌套菜单",
@@ -166,6 +166,36 @@ describe("已登录时的应用路由与导航", () => {
     fireEvent.click(inner);
     expect(inner).toHaveAttribute("aria-expanded", "true");
     expect(leaf()).toBeVisible();
+
+    const dialog = HTMLDialogElement.prototype;
+    const showModal = dialog.showModal, close = dialog.close;
+    dialog.showModal = function () { this.setAttribute("open", ""); };
+    dialog.close = function () { this.removeAttribute("open"); };
+    try {
+      const opener = screen.getByRole("button", { name: "快捷导航" });
+      opener.focus();
+      fireEvent.keyDown(opener, { key: "k", ctrlKey: true });
+      const modal = within(screen.getByRole("dialog", { name: "快捷导航" }));
+      const search = modal.getByRole("searchbox");
+      expect(search).toHaveFocus();
+      for (const term of ["嵌套", "生产安全"]) {
+        fireEvent.change(search, { target: { value: term } });
+        expect(modal.getAllByRole("link")).toHaveLength(1);
+        expect(modal.getByRole("link", { name: "嵌套隐患明细" })).toHaveAttribute("href", `${T}/safety/findings`);
+      }
+      fireEvent.change(search, { target: { value: "嵌套未授权" } });
+      expect(modal.queryByRole("link")).not.toBeInTheDocument();
+      fireEvent.keyDown(search, { key: "Tab", shiftKey: true });
+      expect(modal.getByRole("button", { name: "关闭" })).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+      expect(search).toHaveFocus();
+      fireEvent.click(modal.getByRole("button", { name: "关闭" }));
+      expect(opener).toHaveFocus();
+    } finally {
+      cleanup();
+      dialog.showModal = showModal;
+      dialog.close = close;
+    }
   });
 
   it("支持浏览器历史后退与前进恢复导航", async () => {
