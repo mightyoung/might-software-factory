@@ -135,6 +135,39 @@ describe("已登录时的应用路由与导航", () => {
     }
   });
 
+  it("renders every authorized sidebar level and marks the active leaf", async () => {
+    const adapter = createSyntheticSessionAdapter({ signedInAs: "demo.safety" });
+    const loadMenu = vi.fn<SessionAdapter["loadMenu"]>().mockResolvedValue({
+      applicationId: "safety", title: "嵌套菜单",
+      nodes: [{ id: "group", label: "父级", children: [
+        { id: "nested", label: "内层", children: [
+          { id: "leaf", label: "嵌套隐患明细", path: "safety/findings", permission: "safety.finding.read" },
+        ] },
+        { id: "restricted-group", label: "受限分组", children: [
+          { id: "denied", label: "嵌套未授权", path: "safety/risk", permission: "safety.risk.read" },
+        ] },
+      ] }],
+    });
+    renderSignedIn("demo.safety", "/safety/findings", { ...adapter, loadMenu });
+    const nav = within(await screen.findByRole("navigation", { name: "嵌套菜单导航" }));
+    const outer = nav.getByRole("button", { name: "父级" });
+    const inner = nav.getByRole("button", { name: "内层" });
+    const leaf = () => nav.getByRole("link", { name: "嵌套隐患明细" });
+    expect(outer).toHaveClass("nav-parent-current");
+    expect(inner).toHaveClass("nav-parent-current");
+    expect(leaf()).toHaveAttribute("aria-current", "page");
+    expect(leaf()).toHaveAttribute("href", `${T}/safety/findings`);
+    expect(nav.queryByText("受限分组")).not.toBeInTheDocument();
+    expect(nav.queryByText("嵌套未授权")).not.toBeInTheDocument();
+
+    fireEvent.click(inner);
+    expect(inner).toHaveAttribute("aria-expanded", "false");
+    expect(nav.queryByRole("link", { name: "嵌套隐患明细" })).not.toBeInTheDocument();
+    fireEvent.click(inner);
+    expect(inner).toHaveAttribute("aria-expanded", "true");
+    expect(leaf()).toBeVisible();
+  });
+
   it("支持浏览器历史后退与前进恢复导航", async () => {
     renderSignedIn("demo.manager");
     fireEvent.click(await screen.findByRole("link", { name: "排查任务" }));
