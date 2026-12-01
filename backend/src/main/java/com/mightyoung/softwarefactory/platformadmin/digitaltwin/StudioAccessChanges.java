@@ -49,6 +49,10 @@ final class StudioAccessChanges {
             delete from public.studio_video_source_reader where tenant_id=? and source_ref=? and member_id=?
             """;
     private static final String ADVANCE_SOURCE_REVOKE_EPOCH_SQL = ADVANCE_EPOCH_SQL.stripTrailing() + " returning auth_epoch";
+    private static final String QUEUE_SOURCE_REVOCATION_SQL = """
+            insert into public.studio_video_revocation(tenant_id,event_id,member_id,source_ref,revoked_epoch)
+                values(?,?,?,?,?)
+            """;
     private static final String SOURCE_REVOKED_AUDIT_SQL = """
             insert into public.audit_event(tenant_id,id,actor_id,action,resource_type,resource_id,result,
                   diff_redacted,trace_id,policy_version,occurred_at)
@@ -168,7 +172,7 @@ final class StudioAccessChanges {
         });
     }
 
-    /** Internal, manager-only withdrawal. Audit and epoch commit with the grant change, not with gateway I/O. */
+    /** Internal and manager-only. Grant, epoch, audit and pending replay commit together. */
     boolean revokeVideoSource(HumanSessionAuthorityTransaction.WriteScope scope,
                               HumanSessionAuthorityTransaction.GuardedBoundary proof,
                               UUID member, String sourceRef, UUID traceId, StudioPlaybackSessions playback) {
@@ -186,9 +190,13 @@ final class StudioAccessChanges {
             requireOne(rows);
             long epoch = advanceSourceRevocationEpoch(connection, tenant, member);
             sameBoundary.run();
-            requireOne(update(connection, SOURCE_REVOKED_AUDIT_SQL, tenant, UUID.randomUUID(), context.actorId(),
+            var eventId = UUID.randomUUID();
+            requireOne(update(connection, SOURCE_REVOKED_AUDIT_SQL, tenant, eventId, context.actorId(),
                     member, sourceRef, epoch, traceId.toString(), time.atOffset(ZoneOffset.UTC)));
             sameBoundary.run();
+            requireOne(update(connection, QUEUE_SOURCE_REVOCATION_SQL, tenant, eventId, member, sourceRef, epoch));
+            sameBoundary.run();
+            // This local fast path cannot acknowledge recovery of surviving gateway peers.
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCommit() {
                     playback.sourceGrantRevoked(tenant, member, sourceRef, epoch);

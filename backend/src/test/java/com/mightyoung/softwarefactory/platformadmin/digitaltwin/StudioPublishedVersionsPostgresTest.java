@@ -12,11 +12,13 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -238,6 +240,7 @@ class StudioPublishedVersionsPostgresTest {
         assertTrue(stoppedPeers.isEmpty());
         assertEquals(beforeEpoch, jdbc.queryForObject("select auth_epoch from public.tenant_member where tenant_id=? and id=?",
                 Long.class, A, memberA));
+        assertEquals(0, queuedRevocations(A, memberA), "audit failure and rollback must not enqueue recovery");
         var trace = UUID.randomUUID();
         assertTrue(revoke.apply(trace, false));
         assertFalse(revoke.apply(UUID.randomUUID(), false));
@@ -250,14 +253,100 @@ class StudioPublishedVersionsPostgresTest {
                 select count(*) from public.audit_event where tenant_id=? and action='studio.access.revoke_video_source'
                     and resource_id=? and diff_redacted->>'sourceRef'=?
                 """, Integer.class, A, memberA, sourceA));
+        assertEquals(1, queuedRevocations(A, memberA), "duplicate withdrawal must not add a second event");
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 1L));
         assertEquals(List.of(sourceA), stoppedPeers);
         assertTrue(sessions.open(playerA, screen, 1L).isEmpty());
         assertEquals(Optional.of(sourceB), reads.readSceneVideoSource(playerB, screen, 1L));
         peerB.close();
         assertEquals(List.of(sourceA, sourceB), stoppedPeers);
+        verifyRestartedReplay(restricted, reads, screen, trace, sourceA, sourceV2, memberA, beforeEpoch + 1);
+
         jdbc.update("update public.studio_screen set retired_at=now() where tenant_id=? and screen_key=?", B, screen);
         assertThrows(Forbidden.class, () -> reads.readSceneVideoSource(playerB, screen, 1L));
+    }
+
+    private int queuedRevocations(UUID tenant, UUID member) {
+        return jdbc.queryForObject("""
+                select count(*) from public.studio_video_revocation where tenant_id=? and member_id=?
+                """, Integer.class, tenant, member);
+    }
+
+    private void verifyRestartedReplay(DriverManagerDataSource writer, StudioPlayerReads reads, String screen,
+                                       UUID trace, String sourceRef, String otherSource, UUID member, long epoch) {
+        var eventId = jdbc.queryForObject("select id from public.audit_event where tenant_id=? and trace_id=?",
+                UUID.class, A, trace.toString());
+        assertEquals(eventId, jdbc.queryForObject("""
+                select event_id from public.studio_video_revocation where tenant_id=? and member_id=?
+                """, UUID.class, A, member));
+        String replayUrl = source.getUrl() + "?options=-c%20role%3Dmsf_studio_auth_fixture_replay";
+        var replaySource = new DriverManagerDataSource(replayUrl, "postgres", System.getenv("PGPASSWORD"));
+        var replayJdbc = new JdbcTemplate(replaySource);
+        assertEquals("msf_studio_auth_fixture_replay", replayJdbc.queryForObject("select current_user", String.class));
+        assertEquals(0, replayJdbc.queryForObject("select count(*) from public.studio_video_revocation", Integer.class));
+
+        var first = new StudioVideoRevocations(replaySource, (event, tenant, viewer, ref, cutoff) -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(eventId, event);
+            assertEquals(A, tenant);
+            throw new IllegalStateException("temporarily disconnected gateway");
+        });
+        assertEquals(new StudioVideoRevocations.Result(0, 0, 0), first.replayDue(B));
+        var failureStart = jdbc.queryForObject("select clock_timestamp()", OffsetDateTime.class);
+        assertEquals(new StudioVideoRevocations.Result(1, 0, 1), first.replayDue(A));
+        var retryAt = jdbc.queryForObject("select next_attempt_at from public.studio_video_revocation where tenant_id=? and event_id=?",
+                OffsetDateTime.class, A, eventId);
+        assertFalse(retryAt.isBefore(failureStart.plusSeconds(1)));
+        assertEquals(1, jdbc.queryForObject("select attempts from public.studio_video_revocation where tenant_id=? and event_id=?",
+                Integer.class, A, eventId));
+        jdbc.update("update public.studio_video_revocation set next_attempt_at=statement_timestamp() where tenant_id=? and event_id=?",
+                A, eventId);
+
+        // This fake gateway keeps its per-viewer inventory independently of reconstructed MSF replay objects.
+        record Peer(UUID tenant, UUID member, String sourceRef, long epoch) {}
+        var old = new Peer(A, member, sourceRef, epoch - 1);
+        var otherMember = new Peer(A, request(A, 4).context().memberId(), sourceRef, 0);
+        var otherTenant = new Peer(B, member, sourceRef, 0);
+        var otherCamera = new Peer(A, member, otherSource, epoch - 1);
+        var peers = new ArrayList<>(List.of(old, otherMember, otherTenant, otherCamera));
+        var deliveries = new ArrayList<UUID>();
+        var removed = new ArrayList<Peer>();
+        StudioVideoRevocations.RecoverableBroker gateway = (event, tenant, viewer, ref, cutoff) -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(eventId, event);
+            assertEquals(A, tenant);
+            assertEquals(member, viewer);
+            assertEquals(sourceRef, ref);
+            assertEquals(epoch, cutoff);
+            deliveries.add(event);
+            var affected = peers.stream().filter(peer -> peer.tenant().equals(tenant) && peer.member().equals(viewer)
+                    && peer.sourceRef().equals(ref) && peer.epoch() < cutoff).toList();
+            removed.addAll(affected);
+            peers.removeAll(affected);
+        };
+
+        // Deliberately insufficient DB permissions: gateway success occurred, but the ack cannot commit.
+        assertThrows(SessionSensitiveException.class, () -> new StudioVideoRevocations(writer, gateway).replayDue(A));
+        assertEquals(1, queuedRevocations(A, member));
+        assertEquals(List.of(old), removed);
+
+        jdbc.update("insert into public.studio_video_source_reader(tenant_id,source_ref,member_id) values (?,?,?)",
+                A, sourceRef, member);
+        jdbc.update("update public.tenant_member set auth_epoch=auth_epoch+1 where tenant_id=? and id=?", A, member);
+        var fresh = request(A, 8);
+        when(fresh.context()).thenReturn(new CurrentTenantContext(member, UUID.randomUUID(), A, member, 0, epoch + 1, 1));
+        assertEquals(Optional.of(sourceRef), reads.readSceneVideoSource(fresh, screen, 1L));
+        var newer = new Peer(A, member, sourceRef, epoch + 1);
+        peers.add(newer);
+
+        var afterRestart = new StudioVideoRevocations(
+                new DriverManagerDataSource(replayUrl, "postgres", System.getenv("PGPASSWORD")), gateway);
+        assertEquals(new StudioVideoRevocations.Result(1, 1, 0), afterRestart.replayDue(A));
+        assertEquals(new StudioVideoRevocations.Result(0, 0, 0), afterRestart.replayDue(A));
+        assertEquals(0, queuedRevocations(A, member));
+        assertEquals(List.of(eventId, eventId), deliveries);
+        assertEquals(List.of(old), removed);
+        assertEquals(List.of(otherMember, otherTenant, otherCamera, newer), peers);
     }
 
     private void seedVideoVersion(UUID tenant, String screen, long version, String mode) {
