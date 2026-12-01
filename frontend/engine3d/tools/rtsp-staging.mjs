@@ -1,6 +1,6 @@
 /** Opt-in loopback acceptance; no live cameras, deploy changes, or network downloads. */
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -35,7 +35,7 @@ const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome, zlm, startupProbe, controlProbe, viewerProbe, hookProbe;
+let vite, chrome, zlm, startupProbe, controlProbe, viewerProbe, hookProbe, pullProbe, selectedId;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -249,11 +249,13 @@ paths:
     stage = "GoWVP channel binding";
     const created = (await controlCall("/channels", {
       type: "RTSP", name: "MSF public staging", device_name: "MSF staging test fixture",
-      config: { source_url: "rtsp://127.0.0.1:18854/" + sourcePath, transport: 1 },
+      config: { source_url: "rtsp://127.0.0.1:18854/" + sourcePath,
+        transport: 0, enabled: true, timeout_s: 5, enabled_audio: false },
     })).data;
     assert.ok(channelId.test(created?.id ?? ""), "GoWVP did not create the synthetic channel");
     const played = (await controlCall("/channels/" + created.id + "/play", {})).data;
     const selected = selectedChannel(created, played);
+    selectedId = selected.id;
     streamApp = selected.app;
     streamName = selected.stream;
     controlProof = { selected, health };
@@ -261,11 +263,13 @@ paths:
     // A real RTSP probe of the selected channel triggers GoWVP's on-demand pull
     // before starting the two independently measured WebRTC viewers.
     if (!await zlmIngest(streamApp, streamName)) {
-      try {
-        execFileSync("ffprobe", ["-v", "error", "-rtsp_transport", "tcp", "-timeout", "7000000",
-          "rtsp://127.0.0.1:18854/" + streamApp + "/" + streamName],
-        { stdio: "ignore", timeout: 12000 });
-      } catch { /* The next probe requires the actual registered RTSP media. */ }
+      const probe = spawnSync("ffprobe", ["-v", "error", "-rtsp_transport", "tcp", "-timeout", "7000000",
+        "rtsp://127.0.0.1:18854/" + streamApp + "/" + streamName],
+      { encoding: "utf8", timeout: 12000, maxBuffer: 65536 });
+      pullProbe = { exit: probe.status, timedOut: probe.error?.code === "ETIMEDOUT",
+        notFound: /404|not found/i.test(probe.stderr ?? ""),
+        unauthorized: /401|403|unauthorized/i.test(probe.stderr ?? ""),
+        disconnected: /connection refused|broken pipe|reset by peer/i.test(probe.stderr ?? "") };
     }
     await until(() => zlmIngest(streamApp, streamName), "GoWVP pull is registered");
   }
@@ -414,6 +418,15 @@ paths:
   }
   if (useGoWvp && stage === "GoWVP control plane") console.error(JSON.stringify({ controlProbe, ...await zlm.diagnostics() }));
   if (useGoWvp && stage === "GoWVP callback configuration") console.error(JSON.stringify({ hookProbe, ...await zlm.diagnostics() }));
+  if (useGoWvp && stage === "GoWVP pull channel") {
+    try {
+      const rows = (await controlCall("/channels")).data?.items;
+      const row = Array.isArray(rows) ? rows.find(x => x.id === selectedId) : null;
+      console.error(JSON.stringify({ pullProbe, channelListed: !!row, channelOnline: row?.is_online === true,
+        channelHasSource: row?.config?.source_url === "rtsp://127.0.0.1:18854/" + sourcePath,
+        channelHasRelay: !!row?.config?.stream_key, upstreamStillOnline: await zlmIngest("source", path) }));
+    } catch { console.error(JSON.stringify({ pullProbe, controlDiagnosticUnavailable: true })); }
+  }
   if (useGoWvp && stage === "dual decode") console.error(JSON.stringify({ viewerProbe }));
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
