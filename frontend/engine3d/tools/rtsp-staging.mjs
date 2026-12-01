@@ -325,9 +325,38 @@ paths:
   chrome = await chromium.launch({ channel: "chrome", timeout: 25000, args: ["--use-gl=angle", "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader", "--autoplay-policy=no-user-gesture-required"] });
   active();
-  async function viewer(mode, member) {
+  async function saveViewerRecord(recordPath, deadline, resource) {
+    const record = await open(recordPath, "wx", 0o600);
+    try {
+      await record.writeFile(JSON.stringify({ deadline, resource }));
+      await record.sync();
+    } finally { await record.close(); }
+  }
+  function startController(recordPath, recovery) {
+    const spawnedAt = Date.now();
+    const worker = fork(fileURLToPath(new URL("./zlm-staging-deadline.mjs", import.meta.url)), [],
+      { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [], env: {} });
+    deadlineWorker = worker;
+    const done = once(worker, "exit").catch(() => [null, "error"]);
+    let markArmed, receipt;
+    const armed = new Promise(resolve => { markArmed = resolve; });
+    worker.on("message", result => {
+      if (result?.armed === true) markArmed(true);
+      else receipt = result;
+    });
+    worker.send({ path: recordPath, recovery }, error => {
+      if (error) worker.kill();
+    });
+    return { worker, spawnedAt, done, armed, receipt: () => receipt };
+  }
+  async function controllerReceipt(controller, timeout) {
+    const [exit] = await Promise.race([controller.done, sleep(timeout, [null], { signal: cancelled.signal, ref: false })]);
+    assert.equal(exit, 0, "deadline controller did not complete");
+    return controller.receipt();
+  }
+  async function viewer(mode, member, captureBeforeReply) {
     const page = await chrome.newPage({ viewport: { width: 685, height: 480 } });
-    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false, whepStatus: null };
+    const viewer = { page, allowed: true, id: null, deleteUrl: null, opening: false, whepStatus: null, downstreamReset: false };
     await page.route("**/*", async route => {
       const u = new URL(route.request().url());
       if (u.origin !== fixture) { await route.abort(); return; }
@@ -356,6 +385,15 @@ paths:
         if (response.status !== 201) { await route.fulfill({ status: 502 }); return; }
         if (useZlm) {
           const resource = zlmDeleteLocation(media, response.headers.get("Location"));
+          if (captureBeforeReply) {
+            // The gateway-side relay has the 201 handle. The downstream app receives neither it nor SDP.
+            await captureBeforeReply(resource);
+            viewer.allowed = false;
+            await response.body?.cancel();
+            await route.abort("connectionreset");
+            viewer.downstreamReset = true;
+            return;
+          }
           viewer.id = resource.id;
           viewer.deleteUrl = resource.url;
         } else {
@@ -414,6 +452,32 @@ paths:
     assert.ok(await ingest(), label + " interrupted shared RTSP ingest");
     return deltas;
   }
+  let allocationReceiptLoss;
+  if (deadlineMode === "restart-after") {
+    stage = "lost downstream allocation response";
+    const abandoned = join(scratch, "abandoned-viewer.json");
+    let capturedAt = null;
+    const failed = (await viewer("floor", "c", async resource => {
+      assert.ok(resource.id !== a.id && resource.id !== b.id, "abandoned allocation is not isolated");
+      capturedAt = Date.now();
+      await saveViewerRecord(abandoned, capturedAt, resource.url);
+    })).viewer;
+    await until(async () => failed.downstreamReset && (await stats(failed.page)).state === "unavailable",
+      "client rejection after losing the allocation response");
+    assert.equal(failed.whepStatus, 201, "gateway did not allocate the abandoned viewer");
+    assert.ok(capturedAt !== null && failed.id === null && failed.deleteUrl === null,
+      "the cleanup resource must stay with the gateway-side fixture");
+    const blocked = await stats(failed.page);
+    assert.ok(blocked.closed && blocked.frames === 0, "client used an allocation without receiving an answer");
+    const replacement = startController(abandoned, true);
+    const closed = await controllerReceipt(replacement, 9000);
+    assert.ok(closed?.deleteStatus === 200 && closed.absentStatus === 404 && closed.attemptedAt >= replacement.spawnedAt,
+      "abandoned allocation was not removed");
+    const unaffected = await measureBoth("abandoned allocation cleanup");
+    allocationReceiptLoss = { upstreamStatus: 201, downstream: "connection-reset", abandonedFrames: blocked.frames,
+      deleteStatus: closed.deleteStatus, absentStatus: closed.absentStatus,
+      recoveryMs: closed.removedAt - replacement.spawnedAt, unaffected };
+  }
   let rollbackDeltas, pendingDeltas;
   if (bridge) {
     stage = "Studio rollback";
@@ -432,29 +496,8 @@ paths:
   } else if (deadlineProbe) {
     const deadline = Date.now() + 10000;
     const recordPath = join(scratch, "viewer-deadline.json");
-    const record = await open(recordPath, "wx", 0o600);
-    try {
-      await record.writeFile(JSON.stringify({ deadline, resource: a.deleteUrl }));
-      await record.sync();
-    } finally { await record.close(); }
-    function startController(recovery) {
-      const spawnedAt = Date.now();
-      const worker = fork(fileURLToPath(new URL("./zlm-staging-deadline.mjs", import.meta.url)), [],
-        { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [], env: {} });
-      deadlineWorker = worker;
-      const done = once(worker, "exit").catch(() => [null, "error"]);
-      let markArmed, receipt;
-      const armed = new Promise(resolve => { markArmed = resolve; });
-      worker.on("message", result => {
-        if (result?.armed === true) markArmed(true);
-        else receipt = result;
-      });
-      worker.send({ path: recordPath, recovery }, error => {
-        if (error) worker.kill();
-      });
-      return { worker, spawnedAt, done, armed, receipt: () => receipt };
-    }
-    const first = startController(false);
+    await saveViewerRecord(recordPath, deadline, a.deleteUrl);
+    const first = startController(recordPath, false);
     assert.ok(await Promise.race([first.armed, first.done.then(() => false),
       sleep(3000, false, { signal: cancelled.signal, ref: false })]), "first deadline controller did not arm");
     first.worker.kill("SIGKILL");
@@ -464,11 +507,9 @@ paths:
     const overdue = deadlineMode === "restart-after";
     if (overdue) await sleep(Math.max(0, deadline - Date.now() + 50), undefined, { signal: cancelled.signal });
     const before = await measureBoth(overdue ? "after deadline with no controller" : "before deadline with no controller");
-    const second = startController(true);
+    const second = startController(recordPath, true);
     assert.notEqual(second.worker.pid, first.worker.pid, "controller process was not replaced");
-    const [exit] = await Promise.race([second.done, sleep(19000, [null], { signal: cancelled.signal, ref: false })]);
-    assert.equal(exit, 0, "replacement deadline controller did not complete");
-    const receipt = second.receipt();
+    const receipt = await controllerReceipt(second, 19000);
     assert.ok(receipt && receipt.startedAt >= second.spawnedAt && (overdue
       ? second.spawnedAt > deadline && receipt.startedAt > deadline
       : second.spawnedAt < deadline && receipt.startedAt < deadline),
@@ -541,6 +582,7 @@ paths:
   }
   const report = { gateway: useGoWvp ? gowvpImage : useZlm ? zlmImage : "MediaMTX v1.21.3", ...control,
     ...(expiry ? { isolatedViewerDeadline: expiry } : {}),
+    ...(allocationReceiptLoss ? { allocationReceiptLoss } : {}),
     twoViews: ["floor", "upright"], candidateProtocol: "udp",
     bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
     removedMs, observationMs: Date.now() - clock, revokeStatus, retryStatus: denied,
