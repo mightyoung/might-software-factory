@@ -56,7 +56,7 @@ class StudioPlaybackSessionsTest {
         a1.close();
         assertEquals(List.of(ONE + ":0", ONE + ":1", TWO + ":2"), opened);
         assertEquals(List.of(ONE + ":0"), closed);
-        sessions.sourceGrantRevoked(TENANT, B, ONE);
+        sessions.sourceGrantRevoked(TENANT, B, ONE, 1);
         assertEquals(List.of(ONE + ":0", ONE + ":1"), closed);
         b1.close();
         a2.close();
@@ -67,17 +67,17 @@ class StudioPlaybackSessionsTest {
         sessions.open(a, SCREEN, 1).orElseThrow();
         sessions.open(b, SCREEN, 1).orElseThrow();
         allowed = false;
-        sessions.sourceGrantRevoked(UUID.randomUUID(), A, ONE);
+        sessions.sourceGrantRevoked(UUID.randomUUID(), A, ONE, 1);
         assertTrue(closed.isEmpty());
-        sessions.sourceGrantRevoked(TENANT, A, ONE);
-        sessions.sourceGrantRevoked(TENANT, A, ONE);
+        sessions.sourceGrantRevoked(TENANT, A, ONE, 1);
+        sessions.sourceGrantRevoked(TENANT, A, ONE, 1);
         assertEquals(List.of(ONE + ":0"), closed);
         assertTrue(sessions.open(a, SCREEN, 1).isEmpty());
         assertEquals(2, opened.size());
     }
 
     @Test void revocationWhilePeerIsOpeningClosesItBeforeUse() {
-        duringOpen = () -> sessions.sourceGrantRevoked(TENANT, A, ONE);
+        duringOpen = () -> sessions.sourceGrantRevoked(TENANT, A, ONE, 1);
         assertTrue(sessions.open(a, SCREEN, 1).isEmpty());
         assertEquals(opened, closed);
     }
@@ -95,6 +95,52 @@ class StudioPlaybackSessionsTest {
         doThrow(SessionSensitiveException.rejected()).when(b).requireCurrent();
         assertThrows(SessionSensitiveException.class, () -> sessions.open(b, SCREEN, 1));
         assertTrue(opened.isEmpty());
+    }
+
+    @Test void failedCloseIsRetriedWithoutTouchingOtherPeersOrNewerGrant() {
+        var attempts = new ArrayList<String>();
+        var opened = new ArrayList<String>();
+        var newerA = request(TENANT, A);
+        when(newerA.context()).thenReturn(new CurrentTenantContext(A, A, TENANT, A, 0, 2, 1));
+        var lifecycle = new StudioPlaybackSessions((request, screen, version) -> Optional.of(ONE),
+                (tenant, source, deadline) -> {
+                    var peer = "peer-" + opened.size();
+                    opened.add(peer);
+                    return () -> {
+                        attempts.add(peer);
+                        if (attempts.equals(List.of("peer-0"))) throw new IllegalStateException("temporary gateway failure");
+                    };
+                }, Clock.fixed(NOW, ZoneOffset.UTC));
+
+        lifecycle.open(a, SCREEN, 1).orElseThrow();
+        var unaffected = lifecycle.open(b, SCREEN, 1).orElseThrow();
+        lifecycle.sourceGrantRevoked(TENANT, A, ONE, 1);
+        assertEquals(List.of("peer-0"), attempts);
+        assertTrue(lifecycle.expire()); // Retry even though the former peer's deadline has not arrived.
+        assertEquals(List.of("peer-0", "peer-0"), attempts);
+        var newer = lifecycle.open(newerA, SCREEN, 1).orElseThrow();
+        lifecycle.sourceGrantRevoked(TENANT, A, ONE, 1);
+        assertEquals(List.of("peer-0", "peer-0"), attempts);
+        newer.close();
+        unaffected.close();
+        assertEquals(List.of("peer-0", "peer-0", "peer-2", "peer-1"), attempts);
+    }
+
+    @Test void rejectedInFlightPeerRemainsTrackedWhenFirstCleanupFails() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var policy = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var lifecycle = new StudioPlaybackSessions(
+                (request, screen, version) -> policy.get() ? Optional.of(ONE) : Optional.empty(),
+                (tenant, source, deadline) -> {
+                    policy.set(false);
+                    return () -> {
+                        if (calls.incrementAndGet() == 1) throw new IllegalStateException("temporary gateway failure");
+                    };
+                }, Clock.fixed(NOW, ZoneOffset.UTC));
+        assertTrue(lifecycle.open(a, SCREEN, 1).isEmpty());
+        assertEquals(1, calls.get());
+        assertTrue(lifecycle.expire());
+        assertEquals(2, calls.get());
     }
 
     private static CapturedHumanRequest request(UUID tenant, UUID member) {

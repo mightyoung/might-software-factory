@@ -179,8 +179,9 @@ class StudioPublishedVersionsPostgresTest {
                 "postgres", System.getenv("PGPASSWORD"));
         var restrictedJdbc = new JdbcTemplate(restricted);
         var restrictedTransactions = new DataSourceTransactionManager(restricted);
-        var reads = new StudioPlayerReads(restricted,
-                new ManagedSessionSensitiveSecurityTransaction(restricted, restrictedTransactions, new PostgresAuthorizationWriteGuard(restricted)), human);
+        var restrictedGuard = new PostgresAuthorizationWriteGuard(restricted);
+        var restrictedBoundaries = new ManagedSessionSensitiveSecurityTransaction(restricted, restrictedTransactions, restrictedGuard);
+        var reads = new StudioPlayerReads(restricted, restrictedBoundaries, human);
         assertEquals("msf_studio_auth_fixture_writer", restrictedJdbc.queryForObject("select current_user", String.class));
         assertEquals(0, restrictedJdbc.queryForObject("select count(*) from public.studio_scene_video_binding", Integer.class));
         new TransactionTemplate(restrictedTransactions).executeWithoutResult(status -> {
@@ -212,9 +213,42 @@ class StudioPublishedVersionsPostgresTest {
         assertEquals(Optional.of(sourceV2), reads.readSceneVideoSource(playerA, screen, 2L));
         jdbc.update("update public.studio_video_source set retired_at=now() where tenant_id=? and source_ref=?", A, sourceV2);
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 2L));
-        jdbc.update("delete from public.studio_video_source_reader where tenant_id=? and source_ref=? and member_id=?", A, sourceA, memberA);
+        var changes = new StudioAccessChanges(restricted, restrictedBoundaries, human, new StudioAccessManager(restrictedBoundaries));
+        var manager = request(A, 4);
+        var beforeEpoch = jdbc.queryForObject("select auth_epoch from public.tenant_member where tenant_id=? and id=?",
+                Long.class, A, memberA);
+        var write = new TransactionTemplate(restrictedTransactions);
+        write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        java.util.function.BiFunction<UUID, Boolean, Boolean> revoke = (trace, rollback) -> write.execute(status -> {
+            restrictedJdbc.queryForObject("select set_config('app.tenant_id',?,true)", String.class, A.toString());
+            restrictedGuard.forGlobalSecurityChange(List.of(A));
+            var scope = new HumanSessionAuthorityTransaction.WriteScope(manager,
+                    HumanSessionAuthorityTransaction.Guard.GLOBAL_SECURITY, List.of(A));
+            boolean changed = restrictedBoundaries.withGuarded(scope,
+                    proof -> changes.revokeVideoSource(scope, proof, memberA, sourceA, trace, sessions));
+            if (changed) assertTrue(stoppedPeers.isEmpty(), "must not disconnect before the database commits");
+            if (rollback) status.setRollbackOnly();
+            return changed;
+        });
+        assertThrows(SessionSensitiveException.class, () -> revoke.apply(REJECT_AUDIT, false));
+        assertTrue(revoke.apply(UUID.randomUUID(), true));
+        assertEquals(Optional.of(sourceA), reads.readSceneVideoSource(playerA, screen, 1L));
+        assertTrue(stoppedPeers.isEmpty());
+        assertEquals(beforeEpoch, jdbc.queryForObject("select auth_epoch from public.tenant_member where tenant_id=? and id=?",
+                Long.class, A, memberA));
+        var trace = UUID.randomUUID();
+        assertTrue(revoke.apply(trace, false));
+        assertFalse(revoke.apply(UUID.randomUUID(), false));
+        assertEquals(beforeEpoch + 1, jdbc.queryForObject("""
+                select (diff_redacted->>'memberEpoch')::bigint from public.audit_event
+                where tenant_id=? and action='studio.access.revoke_video_source' and resource_id=? and trace_id=?
+                  and diff_redacted->>'sourceRef'=?
+                """, Long.class, A, memberA, trace.toString(), sourceA));
+        assertEquals(1, jdbc.queryForObject("""
+                select count(*) from public.audit_event where tenant_id=? and action='studio.access.revoke_video_source'
+                    and resource_id=? and diff_redacted->>'sourceRef'=?
+                """, Integer.class, A, memberA, sourceA));
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 1L));
-        sessions.sourceGrantRevoked(A, memberA, sourceA); // The fixture supplies the trusted post-commit event.
         assertEquals(List.of(sourceA), stoppedPeers);
         assertTrue(sessions.open(playerA, screen, 1L).isEmpty());
         assertEquals(Optional.of(sourceB), reads.readSceneVideoSource(playerB, screen, 1L));
