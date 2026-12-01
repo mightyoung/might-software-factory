@@ -1,7 +1,7 @@
 import { MAX_STUDIO_BYTES, parseStudioSnapshot } from "./studioSnapshot.ts";
 
 const signedMax = "9223372036854775807";
-const validVersion = (value: string) => /^[1-9][0-9]{0,18}$/.test(value) &&
+export const validVersion = (value: string) => /^[1-9][0-9]{0,18}$/.test(value) &&
   (value.length < signedMax.length || value <= signedMax);
 
 const failureMessages: Readonly<Record<number, string>> = {

@@ -15,6 +15,10 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -189,6 +193,14 @@ class StudioPublishedVersionsPostgresTest {
 
         assertEquals(Optional.of(sourceA), reads.readSceneVideoSource(playerA, screen, 1L));
         assertEquals(Optional.of(sourceB), reads.readSceneVideoSource(playerB, screen, 1L));
+        var now = Instant.parse("2030-01-01T00:00:00Z");
+        when(playerA.absoluteExpiresAt()).thenReturn(now.plusSeconds(60));
+        when(playerB.absoluteExpiresAt()).thenReturn(now.plusSeconds(60));
+        var stoppedPeers = new ArrayList<String>();
+        var sessions = new StudioPlaybackSessions(reads, (tenant, ref, deadline) -> () -> stoppedPeers.add(ref),
+                Clock.fixed(now, ZoneOffset.UTC));
+        sessions.open(playerA, screen, 1L).orElseThrow();
+        var peerB = sessions.open(playerB, screen, 1L).orElseThrow();
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 2L)); // Missing source grant.
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 3L)); // Missing binding.
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 4L)); // Missing geometry.
@@ -202,7 +214,12 @@ class StudioPublishedVersionsPostgresTest {
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 2L));
         jdbc.update("delete from public.studio_video_source_reader where tenant_id=? and source_ref=? and member_id=?", A, sourceA, memberA);
         assertEquals(Optional.empty(), reads.readSceneVideoSource(playerA, screen, 1L));
+        sessions.sourceGrantRevoked(A, memberA, sourceA); // The fixture supplies the trusted post-commit event.
+        assertEquals(List.of(sourceA), stoppedPeers);
+        assertTrue(sessions.open(playerA, screen, 1L).isEmpty());
         assertEquals(Optional.of(sourceB), reads.readSceneVideoSource(playerB, screen, 1L));
+        peerB.close();
+        assertEquals(List.of(sourceA, sourceB), stoppedPeers);
         jdbc.update("update public.studio_screen set retired_at=now() where tenant_id=? and screen_key=?", B, screen);
         assertThrows(Forbidden.class, () -> reads.readSceneVideoSource(playerB, screen, 1L));
     }

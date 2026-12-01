@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Scoped live world video fixture</title>
+<canvas id="scene" style="display:block;width:640px;height:440px"></canvas>
+<script type="module">
+import { createScopedLiveVideo } from "../../core/scopedLiveVideo.ts";
+import { mountEngine } from "../../core/EngineKernel.ts";
+
+const canvas = document.querySelector("#scene");
+const scene = { schemaVersion: 1, screenId: "test-screen", devices: [] };
+const engine = mountEngine(canvas, scene, state => { canvas.dataset.engine = state; },
+  undefined, { sceneMode: "player-readonly" });
+const requests = new Map(), sessions = new Map(), events = [];
+const player = createScopedLiveVideo({
+  open(scope, signal) {
+    events.push(["open", scope.version]);
+    signal.addEventListener("abort", () => events.push(["abort", scope.version]), { once: true });
+    // Test a transport that still resolves after cancellation.
+    return new Promise(resolve => requests.set(scope.version, resolve));
+  },
+}, () => document.createElement("video"), state => { canvas.dataset.media = state; });
+
+window.scopedVideoFixture = {
+  events,
+  open(version, mode) {
+    player.replace({
+      scope: { screenId: scene.screenId, version },
+      placement: { mode, x: -2, y: mode === "floor" ? 0 : 2, z: 1, width: 6, height: 3, yaw: 15 },
+      surface: engine,
+    });
+  },
+  deliver(version, color) {
+    const source = document.createElement("canvas");
+    source.width = 160;
+    source.height = 90;
+    const ctx = source.getContext("2d");
+    const stream = source.captureStream(15);
+    const controller = new AbortController();
+    sessions.set(version, controller);
+    const paint = () => { ctx.fillStyle = color; ctx.fillRect(0, 0, source.width, source.height); };
+    const timer = setInterval(paint, 70);
+    paint();
+    requests.get(version)({
+      scope: { screenId: scene.screenId, version }, stream, terminal: controller.signal,
+      close() {
+        clearInterval(timer);
+        for (const track of stream.getTracks()) track.stop();
+        events.push(["close", version]);
+      },
+    });
+    requests.delete(version);
+  },
+  revoke(version) { sessions.get(version).abort("revoked"); },
+};
+window.addEventListener("pagehide", () => { player.stop(); engine.dispose(); });
+</script>
+</html>
