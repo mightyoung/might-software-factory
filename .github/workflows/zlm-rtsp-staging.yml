@@ -17,6 +17,17 @@ jobs:
   zlm-loopback:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: zlm
+            image: zlmediakit/zlmediakit@sha256:6a1189ea2af2df66af3519bb984a0f7c146dc9cdac2a51ade3d7347aa27cd685
+          - mode: gowvp
+            image: gospace/gowvp@sha256:5426632ce744b7d5f57ea1b5384aa26e31f97e71b35a9346427a176eb3812d3c
+    env:
+      GATEWAY_IMAGE: ${{ matrix.image }}
+      GATEWAY_MODE: ${{ matrix.mode }}
     defaults:
       run:
         working-directory: frontend/engine3d
@@ -33,8 +44,7 @@ jobs:
       - name: Fetch pinned gateway and prepare the licensed public test clip
         shell: bash
         run: |
-          docker --host=unix:///var/run/docker.sock pull --platform=linux/amd64 \
-            zlmediakit/zlmediakit@sha256:6a1189ea2af2df66af3519bb984a0f7c146dc9cdac2a51ade3d7347aa27cd685
+          docker --host=unix:///var/run/docker.sock pull --platform=linux/amd64 "$GATEWAY_IMAGE"
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           curl --fail --silent --show-error --retry 2 --max-time 45 --max-filesize 8000000 \
             --proto '=https' --user-agent 'MSF ZLMediaKit acceptance (https://github.com/mightyoung/might-software-factory)' \
@@ -44,10 +54,4 @@ jobs:
             -map 0:v:0 -an -vf scale=426:-2 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -g 24 \
             "$RUNNER_TEMP/msf-zlm-public.mp4"
       - name: Decode two real streams and close only the selected viewer
-        run: node tools/rtsp-staging.mjs --zlm "$RUNNER_TEMP/msf-zlm-public.mp4"
-      - name: Verify GoWVP control-plane channel with its bundled media server
-        shell: bash
-        run: |
-          docker --host=unix:///var/run/docker.sock pull --platform=linux/amd64 \
-            gospace/gowvp@sha256:5426632ce744b7d5f57ea1b5384aa26e31f97e71b35a9346427a176eb3812d3c
-          node tools/rtsp-staging.mjs --gowvp "$RUNNER_TEMP/msf-zlm-public.mp4"
+        run: node tools/rtsp-staging.mjs "--$GATEWAY_MODE" "$RUNNER_TEMP/msf-zlm-public.mp4"

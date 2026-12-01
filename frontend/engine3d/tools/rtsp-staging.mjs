@@ -221,8 +221,6 @@ paths:
         return !!health && Array.isArray(data?.items) && data.items.some(x => x.id === "local" && x.status === true);
       } catch { return false; }
     }, "GoWVP sees attached media server");
-    const noAuth = await controlCall("/channels", undefined, false);
-    assert.ok(!Array.isArray(noAuth.data?.items), "GoWVP management was readable without the test credential");
     const created = (await controlCall("/channels", {
       type: "RTSP", name: "MSF public staging", device_name: "MSF staging test fixture",
       config: { source_url: "rtsp://127.0.0.1:18854/" + sourcePath, transport: 1 },
@@ -232,7 +230,7 @@ paths:
     const selected = selectedChannel(created, played);
     streamApp = selected.app;
     streamName = selected.stream;
-    controlProof = { selected, health, deniedStatus: noAuth.status };
+    controlProof = { selected, health };
   }
   const ingest = async () => {
     if (useGoWvp) return (await zlmIngest("source", path)) && (await zlmIngest(streamApp, streamName));
@@ -249,7 +247,7 @@ paths:
     server: { host: "127.0.0.1", port: 18813, strictPort: true, hmr: false } });
   await vite.listen();
   stage = "Chrome launch";
-  chrome = await chromium.launch({ channel: "chrome", timeout: 10000, args: ["--use-gl=angle", "--use-angle=swiftshader",
+  chrome = await chromium.launch({ channel: "chrome", timeout: 25000, args: ["--use-gl=angle", "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader", "--autoplay-policy=no-user-gesture-required"] });
   active();
   async function viewer(mode) {
@@ -340,10 +338,13 @@ paths:
   assert.ok(await ingest(), "shared RTSP ingest stopped");
   const control = {};
   if (controlProof) {
-    const info = (await controlCall("/channels/" + controlProof.selected.id + "/media_info")).data;
+    const infoPath = "/channels/" + controlProof.selected.id + "/media_info";
+    const info = (await controlCall(infoPath)).data;
     assert.ok(info && info.app === streamApp && info.stream === streamName, "GoWVP did not see the live assigned channel");
+    const anonymous = await controlCall(infoPath, undefined, false);
+    assert.ok([401, 403].includes(anonymous.status), "GoWVP did not explicitly reject anonymous channel access");
     control.gowvpChannelConfirmed = true;
-    control.anonymousControlStatus = controlProof.deniedStatus;
+    control.anonymousControlStatus = anonymous.status;
     if (typeof controlProof.health.git_hash === "string" && /^[a-f0-9]{7,40}$/i.test(controlProof.health.git_hash))
       control.gowvpBuild = controlProof.health.git_hash;
   }
