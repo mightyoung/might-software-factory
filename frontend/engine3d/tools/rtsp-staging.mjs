@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { prepareZlm, zlmDeleteLocation, zlmImage } from "./zlm-staging.mjs";
-import { channelId, controlOrigin, gowvpImage, selectedChannel, sourcePath } from "./gowvp-staging.mjs";
+import { channelId, controlOrigin, controlResponse, gowvpImage, selectedChannel, sourcePath } from "./gowvp-staging.mjs";
 
 const [binArg, clipArg, evidenceDir] = process.argv.slice(2);
 const useGoWvp = binArg === "--gowvp";
@@ -82,8 +82,7 @@ async function controlCall(path, body, authorize = true) {
     body: body === undefined ? undefined : JSON.stringify(body) });
   let payload;
   try { payload = await r.json(); } catch { /* no valid API response */ }
-  return { status: r.status, data: r.ok ? payload?.data : undefined,
-    reason: typeof payload?.reason === "string" && /^[A-Z_]{1,32}$/.test(payload.reason) ? payload.reason : undefined };
+  return controlResponse(r.status, payload);
 }
 async function zlmIngest(app, stream) {
   const r = await zlmRequest("getMediaList", { schema: "rtsp", app, stream });

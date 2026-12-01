@@ -5,6 +5,13 @@ export const channelId = /^[a-zA-Z0-9_-]{1,64}$/;
 export const controlOrigin = "http://127.0.0.1:18888";
 export const sourcePath = "source/public-demo";
 
+// GoWVP uses goddd/web.Success, which serializes the result at the JSON root.
+export function controlResponse(status, payload) {
+  const object = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : undefined;
+  const reason = typeof object?.reason === "string" && /^[A-Z_]{1,32}$/.test(object.reason) ? object.reason : undefined;
+  return { status, data: status === 200 && !object?.reason ? object : undefined, reason };
+}
+
 export function selectedChannel(created, played) {
   if (!channelId.test(created?.id ?? "") || created.type !== "RTSP" || created.app !== "pull" ||
       created.stream !== created.id || played?.app !== created.app || played.stream !== created.stream) {

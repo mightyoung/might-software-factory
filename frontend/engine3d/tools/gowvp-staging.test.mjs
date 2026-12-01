@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { gowvpConfig, selectedChannel } from "./gowvp-staging.mjs";
+import { controlResponse, gowvpConfig, selectedChannel } from "./gowvp-staging.mjs";
+
+test("uses the actual top-level GoWVP response and never accepts error data", () => {
+  const data = { items: [{ id: "local", status: true }], total: 1 };
+  assert.deepEqual(controlResponse(200, data).data, data);
+  assert.equal(controlResponse(401, { reason: "UNAUTHORIZED", ...data }).data, undefined);
+  assert.equal(controlResponse(200, { reason: "UNAUTHORIZED", ...data }).data, undefined);
+  assert.equal(controlResponse(200, []).data, undefined);
+});
 
 test("binds a playback negotiation only to the created synthetic RTSP channel", () => {
   const row = { id: "RTSP-X", type: "RTSP", app: "pull", stream: "RTSP-X" };
