@@ -1,5 +1,5 @@
 /** Private helper for the opt-in, loopback-only RTSP acceptance. */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -103,12 +103,24 @@ enable_mp4=0
       try {
         const owned = ownedId || recoverOwnedId();
         if (!owned) return { owned: false };
-        const log = docker("logs", "--tail", "60", owned);
+        // Docker returns stdout and stderr separately; keep both private and only emit classifications.
+        const captured = spawnSync("docker", [dockerSocket, "logs", "--tail", "120", owned],
+          { encoding: "utf8", timeout: 4500, maxBuffer: 256 * 1024 });
+        const log = (captured.stdout ?? "") + (captured.stderr ?? "");
+        const exit = docker("inspect", "--format", "{{.State.ExitCode}}", owned);
         return { owned: true, running: docker("inspect", "--format", "{{.State.Running}}", owned) === "true",
+          containerExit: /^[0-9]{1,3}$/.test(exit) ? Number(exit) : null,
           reportsHttp: /TCP (?:server )?listening on.*18889/i.test(log),
           reportsRtsp: /TCP (?:server )?listening on.*18854/i.test(log),
           reportsPermission: /permission denied|read.only file system/i.test(log),
-          reportsBindFailure: /address in use|failed to bind/i.test(log) };
+          reportsBindFailure: /address in use|failed to bind/i.test(log),
+          reportsInvalidConfig: /toml|SetupConfig|invalid (?:config|parameter)|unmarshal/i.test(log),
+          reportsDatabaseFailure: /database.*(?:failed|error)|sqlite.*(?:error|failed)|unable to open database/i.test(log),
+          reportsGoPanic: /\bpanic:/i.test(log),
+          reportsDependencyFailure: /shared librar|GLIBC_|not found.*\.so/i.test(log),
+          reportsMediaChildExit: /MediaServer.*(?:exit|退出)|zlm.*运行失败/i.test(log),
+          reportsControlStart: /服务启动成功|starting http|listening.*18888/i.test(log),
+          reportsHttpConfig: /\bHTTPPort\b|http.*timeout/i.test(log) };
       } catch { return { transportDiagnosticsAvailable: false }; }
     },
     cleanup() {
