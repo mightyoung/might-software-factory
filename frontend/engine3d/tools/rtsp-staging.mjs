@@ -35,7 +35,7 @@ const basic = (user, pass) => "Basic " + Buffer.from(user + ":" + pass).toString
 const adminHeaders = { Authorization: basic("control", admin) };
 const children = [];
 const cancelled = new AbortController();
-let vite, chrome, zlm, startupProbe;
+let vite, chrome, zlm, startupProbe, controlProbe;
 const interrupt = code => {
   if (cancelled.signal.aborted) return;
   process.exitCode = code;
@@ -82,7 +82,8 @@ async function controlCall(path, body, authorize = true) {
     body: body === undefined ? undefined : JSON.stringify(body) });
   let payload;
   try { payload = await r.json(); } catch { /* no valid API response */ }
-  return { status: r.status, data: r.ok ? payload?.data : undefined };
+  return { status: r.status, data: r.ok ? payload?.data : undefined,
+    reason: typeof payload?.reason === "string" && /^[A-Z_]{1,32}$/.test(payload.reason) ? payload.reason : undefined };
 }
 async function zlmIngest(app, stream) {
   const r = await zlmRequest("getMediaList", { schema: "rtsp", app, stream });
@@ -91,9 +92,9 @@ async function zlmIngest(app, stream) {
   return body.code === 0 && Array.isArray(body.data) &&
     body.data.some(row => row.schema === "rtsp" && row.app === app && row.stream === stream);
 }
-async function until(check, context) {
+async function until(check, context, timeout = 14000) {
   const start = Date.now();
-  while (Date.now() - start < 14000) {
+  while (Date.now() - start < timeout) {
     active();
     if (await check()) return Date.now() - start;
     await sleep(150, undefined, { signal: cancelled.signal });
@@ -208,11 +209,19 @@ paths:
     stage = "GoWVP control plane";
     await until(async () => {
       try {
-        health = (await controlCall("/health", undefined, false)).data;
-        const { data } = await controlCall("/media_servers");
-        return !!health && Array.isArray(data?.items) && data.items.some(x => x.id === "local" && x.status === true);
-      } catch { return false; }
-    }, "GoWVP sees attached media server");
+        const h = await controlCall("/health", undefined, false);
+        health = h.data;
+        const v = await controlCall("/media_servers");
+        const items = Array.isArray(v.data?.items) ? v.data.items : [];
+        controlProbe = { healthStatus: h.status, healthData: !!health, mediaStatus: v.status,
+          mediaReason: v.reason, mediaCount: items.length,
+          localListed: items.some(x => x.id === "local"), localOnline: items.some(x => x.id === "local" && x.status === true) };
+        return controlProbe.healthData && controlProbe.localOnline;
+      } catch (failure) {
+        controlProbe = { transport: failure?.name === "TypeError" ? "disconnected" : "unavailable" };
+        return false;
+      }
+    }, "GoWVP sees attached media server", 36000);
   }
   // GoWVP configures its bundled ZLM at startup. Begin publishing after its
   // control plane has reported the owned media server, not during that handoff.
@@ -372,6 +381,7 @@ paths:
   if (zlm && (stage === "owned gateway startup" || stage === "owned ZLMediaKit container creation")) {
     console.error(JSON.stringify({ startupProbe, ...await zlm.diagnostics() }));
   }
+  if (useGoWvp && stage === "GoWVP control plane") console.error(JSON.stringify({ controlProbe, ...await zlm.diagnostics() }));
   if (!cancelled.signal.aborted) process.exitCode = 1;
 } finally {
   await chrome?.close().catch(() => {});

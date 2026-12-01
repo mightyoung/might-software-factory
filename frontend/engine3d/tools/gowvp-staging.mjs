@@ -22,7 +22,7 @@ Username = "staging-admin"
 Password = "${password}"
 RTMPSecret = "${password}"
 [Server.HTTP]
-Port = 18888
+Port = 15123
 Timeout = "20s"
 APISecret = "${controlKey}"
 JwtSecret = "${password}"
@@ -57,7 +57,7 @@ Secret = "${mediaKey}"
 Type = "zlm"
 WebHookIP = "127.0.0.1"
 SDPIP = "127.0.0.1"
-RTPPortRange = "20000-20100"
+RTPPortRange = "18890-18900"
 PreviewDisabled = true
 [ONVIF]
 Username = "staging-onvif"

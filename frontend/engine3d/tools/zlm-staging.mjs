@@ -82,7 +82,7 @@ enable_mp4=0
   }
   return {
     create() {
-      const launch = withControl ? ["-p", "127.0.0.1:18888:18888/tcp",
+      const launch = withControl ? ["-p", "127.0.0.1:18888:15123/tcp",
         "--entrypoint", "/opt/media/bin/gowvp", gowvpImage, "-conf", "/opt/media/bin/configs"] :
         ["--mount", "type=bind,src=" + config + ",dst=/run/msf-stage.ini,readonly",
           "--entrypoint", "/opt/media/bin/MediaServer", zlmImage, "-c", "/run/msf-stage.ini"];
@@ -122,7 +122,7 @@ enable_mp4=0
           reportsGoPanic: /\bpanic:/i.test(log),
           reportsDependencyFailure: /shared librar|GLIBC_|not found.*\.so/i.test(log),
           reportsMediaChildExit: /MediaServer.*(?:exit|退出)|zlm.*运行失败/i.test(log),
-          reportsControlStart: /服务启动成功|starting http|listening.*18888/i.test(log),
+          reportsControlStart: /服务启动成功|starting http|listening.*15123/i.test(log),
           reportsHttpConfig: /\bHTTPPort\b|http.*timeout/i.test(log),
           deniesControlConfigRead: /config\.toml[^\r\n]*permission denied/i.test(log),
           deniesMediaConfigRead: /zlm\.ini[^\r\n]*permission denied/i.test(log),
