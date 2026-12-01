@@ -6,6 +6,7 @@ import com.mightyoung.softwarefactory.identity.HumanSessionAuthorityTransaction;
 import com.mightyoung.softwarefactory.identity.SessionSensitiveException;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceUtils;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.sql.DataSource;
@@ -43,6 +44,16 @@ final class StudioAccessChanges {
             """;
     static final String ADVANCE_EPOCH_SQL = """
             update public.tenant_member set auth_epoch=auth_epoch+1 where tenant_id=? and id=?
+            """;
+    private static final String REVOKE_SOURCE_SQL = """
+            delete from public.studio_video_source_reader where tenant_id=? and source_ref=? and member_id=?
+            """;
+    private static final String ADVANCE_SOURCE_REVOKE_EPOCH_SQL = ADVANCE_EPOCH_SQL.stripTrailing() + " returning auth_epoch";
+    private static final String SOURCE_REVOKED_AUDIT_SQL = """
+            insert into public.audit_event(tenant_id,id,actor_id,action,resource_type,resource_id,result,
+                  diff_redacted,trace_id,policy_version,occurred_at)
+             values(?,?,?,'studio.access.revoke_video_source','studio_access',?,'SUCCESS',
+                  jsonb_build_object('sourceRef',cast(? as text),'memberEpoch',cast(? as bigint)),?,'studio-access-v1',?)
             """;
     static final String AUDIT_SQL = """
             insert into public.audit_event(tenant_id,id,actor_id,action,resource_type,resource_id,result,
@@ -155,6 +166,46 @@ final class StudioAccessChanges {
             sameBoundary.run();
             return true;
         });
+    }
+
+    /** Internal, manager-only withdrawal. Audit and epoch commit with the grant change, not with gateway I/O. */
+    boolean revokeVideoSource(HumanSessionAuthorityTransaction.WriteScope scope,
+                              HumanSessionAuthorityTransaction.GuardedBoundary proof,
+                              UUID member, String sourceRef, UUID traceId, StudioPlaybackSessions playback) {
+        return managed(scope, proof, (context, connection, time, sameBoundary) -> {
+            Objects.requireNonNull(member);
+            Objects.requireNonNull(traceId);
+            Objects.requireNonNull(playback);
+            if (sourceRef == null || !sourceRef.matches("vid_[0-9a-f]{32}"))
+                throw new IllegalArgumentException("Invalid Studio video source reference");
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) throw SessionSensitiveException.unavailable();
+            var tenant = context.tenantId();
+            int rows = update(connection, REVOKE_SOURCE_SQL, tenant, sourceRef, member);
+            sameBoundary.run();
+            if (rows == 0) return false;
+            requireOne(rows);
+            long epoch = advanceSourceRevocationEpoch(connection, tenant, member);
+            sameBoundary.run();
+            requireOne(update(connection, SOURCE_REVOKED_AUDIT_SQL, tenant, UUID.randomUUID(), context.actorId(),
+                    member, sourceRef, epoch, traceId.toString(), time.atOffset(ZoneOffset.UTC)));
+            sameBoundary.run();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    playback.sourceGrantRevoked(tenant, member, sourceRef, epoch);
+                }
+            });
+            return true;
+        });
+    }
+
+    private long advanceSourceRevocationEpoch(Connection connection, UUID tenant, UUID member) throws SQLException {
+        try (var statement = prepare(connection, ADVANCE_SOURCE_REVOKE_EPOCH_SQL, tenant, member);
+             var rows = statement.executeQuery()) {
+            if (!rows.next()) throw SessionSensitiveException.unavailable();
+            long epoch = rows.getLong(1);
+            if (rows.wasNull() || epoch < 1 || rows.next()) throw SessionSensitiveException.unavailable();
+            return epoch;
+        }
     }
 
     /** Retirement keeps the key and historical grants; fresh Player and publication checks deny the inactive screen. */

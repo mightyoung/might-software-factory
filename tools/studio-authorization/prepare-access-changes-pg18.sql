@@ -73,5 +73,6 @@ grant insert(tenant_id,screen_key), update(retired_at) on public.studio_screen t
 grant update(auth_epoch) on public.tenant_member to msf_studio_auth_fixture_writer;
 grant select, insert on public.studio_publication to msf_studio_auth_fixture_writer;
 grant select on public.studio_video_source, public.studio_video_source_reader, public.studio_scene_video_binding to msf_studio_auth_fixture_writer;
+grant delete on public.studio_video_source_reader to msf_studio_auth_fixture_writer;
 grant insert on public.audit_event to msf_studio_auth_fixture_writer;
 commit;

@@ -7,14 +7,13 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 
-/** Dormant, process-local lifecycle. No endpoint, broker adapter, event delivery or timer is installed here. */
+/** Dormant, process-local lifecycle. No endpoint, broker adapter or timer is installed here. */
 final class StudioPlaybackSessions {
     private static final int MAX_LEASES = 128;
     private static final long MAX_LEASE_SECONDS = 30;
@@ -34,6 +33,7 @@ final class StudioPlaybackSessions {
 
     @FunctionalInterface
     interface Peer {
+        // Idempotent for this peer, including if a previous attempt succeeded but lost its response.
         void close();
     }
 
@@ -68,7 +68,7 @@ final class StudioPlaybackSessions {
 
         expire();
         if (!clock.instant().isBefore(deadline)) return Optional.empty();
-        var lease = new Lease(target, context.memberId(), sourceRef, deadline);
+        var lease = new Lease(target, context.memberId(), context.memberAuthEpoch(), sourceRef, deadline);
         synchronized (leases) {
             if (leases.size() >= MAX_LEASES) throw SessionSensitiveException.unavailable();
             leases.add(lease);
@@ -82,7 +82,7 @@ final class StudioPlaybackSessions {
             if (lookup.read(request, target.screenKey(), version).filter(sourceRef::equals).isEmpty()) return Optional.empty();
             request.requireCurrent();
             synchronized (leases) {
-                if (!leases.contains(lease) || !clock.instant().isBefore(deadline)) return Optional.empty();
+                if (lease.cancelled || !clock.instant().isBefore(deadline)) return Optional.empty();
                 lease.peer = peer;
                 attached = true;
                 return Optional.of(lease);
@@ -90,21 +90,24 @@ final class StudioPlaybackSessions {
         } finally {
             if (!attached) {
                 synchronized (leases) {
-                    leases.remove(lease);
+                    if (peer == null) leases.remove(lease);
+                    else lease.peer = peer;
                 }
-                if (peer != null) stop(List.of(peer));
+                if (peer != null) cancel(leaseToClose -> leaseToClose == lease);
             }
         }
     }
 
-    // A future trusted caller should deliver this only after grant withdrawal commits.
-    void sourceGrantRevoked(UUID tenant, UUID member, String sourceRef) {
-        remove(lease -> lease.target.tenantId().equals(tenant) && lease.member.equals(member) && lease.sourceRef.equals(sourceRef));
+    // Delivered only after commit. A replay must not close sessions opened after reauthorization.
+    void sourceGrantRevoked(UUID tenant, UUID member, String sourceRef, long committedEpoch) {
+        cancel(lease -> lease.target.tenantId().equals(tenant) && lease.member.equals(member)
+                && lease.sourceRef.equals(sourceRef) && lease.memberEpoch < committedEpoch);
     }
 
-    void expire() {
+    /** Retry failed closures as well as deadlines. False means one or more closes must be retried. */
+    boolean expire() {
         var now = clock.instant();
-        remove(lease -> !now.isBefore(lease.deadline));
+        return cancel(lease -> lease.cancelled || !now.isBefore(lease.deadline));
     }
 
     private Peer startPeer(UUID tenant, String sourceRef, Instant deadline) {
@@ -115,49 +118,66 @@ final class StudioPlaybackSessions {
         }
     }
 
-    private void remove(Predicate<Lease> matches) {
-        var peers = new ArrayList<Peer>();
+    private boolean cancel(Predicate<Lease> matches) {
+        var pending = new ArrayList<Lease>();
         synchronized (leases) {
-            var iterator = leases.iterator();
-            while (iterator.hasNext()) {
-                var lease = iterator.next();
+            for (var lease : leases) {
                 if (!matches.test(lease)) continue;
-                iterator.remove();
-                if (lease.peer != null) {
-                    peers.add(lease.peer);
-                    lease.peer = null;
+                lease.cancelled = true;
+                pending.add(lease);
+            }
+        }
+        for (var lease : pending) {
+            Peer peer;
+            synchronized (leases) {
+                if (lease.peer == null || lease.closing) continue;
+                lease.closing = true;
+                peer = lease.peer;
+            }
+            boolean closed = false;
+            try {
+                // Do not hold the lifecycle lock across gateway I/O.
+                peer.close();
+                closed = true;
+            } catch (RuntimeException failure) {
+                // Keep the exact handle and its capacity slot for retry.
+            } finally {
+                synchronized (leases) {
+                    lease.closing = false;
+                    if (closed) {
+                        leases.remove(lease);
+                        lease.peer = null;
+                    }
                 }
             }
         }
-        stop(peers);
-    }
-
-    private static void stop(List<Peer> peers) {
-        boolean failed = false;
-        for (var peer : peers) {
-            try {
-                peer.close();
-            } catch (RuntimeException failure) {
-                failed = true;
-            }
+        synchronized (leases) {
+            // Pending broker allocations and concurrent closes are not yet confirmed stopped.
+            return pending.stream().noneMatch(leases::contains);
         }
-        if (failed) throw SessionSensitiveException.unavailable();
     }
 
     final class Lease implements AutoCloseable {
         private final StudioPublicationPolicy.Target target;
         private final UUID member;
+        private final long memberEpoch;
         private final String sourceRef;
         private final Instant deadline;
-        private Peer peer; // Accessed only under the leases lock.
+        // Mutable state is guarded by the leases lock; only the elected closer uses the handle outside it.
+        private Peer peer;
+        private boolean cancelled;
+        private boolean closing;
 
-        private Lease(StudioPublicationPolicy.Target target, UUID member, String sourceRef, Instant deadline) {
+        private Lease(StudioPublicationPolicy.Target target, UUID member, long memberEpoch, String sourceRef, Instant deadline) {
             this.target = target;
             this.member = member;
+            this.memberEpoch = memberEpoch;
             this.sourceRef = sourceRef;
             this.deadline = deadline;
         }
 
-        @Override public void close() { remove(lease -> lease == this); }
+        @Override public void close() {
+            if (!cancel(lease -> lease == this)) throw SessionSensitiveException.unavailable();
+        }
     }
 }
