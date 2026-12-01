@@ -4,7 +4,7 @@ import { fork, spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createSocket } from "node:dgram";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer as tcpServer } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -34,8 +34,9 @@ if (bridge && (!useGoWvp || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(brid
   console.error("Invalid Studio loopback bridge configuration");
   process.exit(2);
 }
-const deadlineProbe = process.env.MSF_STAGE_VIEWER_DEADLINE === "1";
-if (deadlineProbe && (!useGoWvp || bridge)) {
+const deadlineMode = process.env.MSF_STAGE_VIEWER_DEADLINE;
+const deadlineProbe = deadlineMode !== undefined;
+if (deadlineProbe && (!useGoWvp || bridge || !["restart-before", "restart-after"].includes(deadlineMode))) {
   console.error("The deadline fixture requires standalone loopback GoWVP");
   process.exit(2);
 }
@@ -430,25 +431,58 @@ paths:
     assert.equal(revokeStatus, 204, "Studio replacement replay did not confirm A gateway removal");
   } else if (deadlineProbe) {
     const deadline = Date.now() + 10000;
-    deadlineWorker = fork(fileURLToPath(new URL("./zlm-staging-deadline.mjs", import.meta.url)), [],
-      { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [], env: {} });
-    const done = once(deadlineWorker, "exit").catch(() => [null, "error"]);
-    let receipt;
-    deadlineWorker.once("message", result => { receipt = result; });
-    deadlineWorker.send({ deadline, resource: a.deleteUrl }, error => {
-      if (error) deadlineWorker.kill();
-    });
-    const before = await measureBoth("before viewer deadline");
-    assert.ok(Date.now() < deadline, "the live baseline crossed the deadline");
-    const [exit] = await Promise.race([done, sleep(19000, [null], { signal: cancelled.signal, ref: false })]);
-    assert.equal(exit === 0, true, "deadline controller did not complete");
-    assert.ok(receipt?.attemptedAt >= deadline && receipt.removedAt >= receipt.attemptedAt &&
-      receipt.removedAt <= deadline + 4000 && receipt.deleteStatus === 200 && receipt.absentStatus === 404,
+    const recordPath = join(scratch, "viewer-deadline.json");
+    const record = await open(recordPath, "wx", 0o600);
+    try {
+      await record.writeFile(JSON.stringify({ deadline, resource: a.deleteUrl }));
+      await record.sync();
+    } finally { await record.close(); }
+    function startController(recovery) {
+      const spawnedAt = Date.now();
+      const worker = fork(fileURLToPath(new URL("./zlm-staging-deadline.mjs", import.meta.url)), [],
+        { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [], env: {} });
+      deadlineWorker = worker;
+      const done = once(worker, "exit").catch(() => [null, "error"]);
+      let markArmed, receipt;
+      const armed = new Promise(resolve => { markArmed = resolve; });
+      worker.on("message", result => {
+        if (result?.armed === true) markArmed(true);
+        else receipt = result;
+      });
+      worker.send({ path: recordPath, recovery }, error => {
+        if (error) worker.kill();
+      });
+      return { worker, spawnedAt, done, armed, receipt: () => receipt };
+    }
+    const first = startController(false);
+    assert.ok(await Promise.race([first.armed, first.done.then(() => false),
+      sleep(3000, false, { signal: cancelled.signal, ref: false })]), "first deadline controller did not arm");
+    first.worker.kill("SIGKILL");
+    const [, firstSignal] = await first.done;
+    assert.equal(firstSignal, "SIGKILL", "original deadline controller was not stopped");
+    assert.ok(Date.now() < deadline && !first.receipt(), "original controller did not stop before deadline");
+    const overdue = deadlineMode === "restart-after";
+    if (overdue) await sleep(Math.max(0, deadline - Date.now() + 50), undefined, { signal: cancelled.signal });
+    const before = await measureBoth(overdue ? "after deadline with no controller" : "before deadline with no controller");
+    const second = startController(true);
+    assert.notEqual(second.worker.pid, first.worker.pid, "controller process was not replaced");
+    const [exit] = await Promise.race([second.done, sleep(19000, [null], { signal: cancelled.signal, ref: false })]);
+    assert.equal(exit, 0, "replacement deadline controller did not complete");
+    const receipt = second.receipt();
+    assert.ok(receipt && receipt.startedAt >= second.spawnedAt && (overdue
+      ? second.spawnedAt > deadline && receipt.startedAt > deadline
+      : second.spawnedAt < deadline && receipt.startedAt < deadline),
+      "replacement did not load the original record in the intended deadline window");
+    const notBefore = Math.max(deadline, receipt.startedAt);
+    assert.ok(receipt.attemptedAt >= notBefore && receipt.removedAt >= receipt.attemptedAt &&
+      receipt.removedAt <= notBefore + 4000 && receipt.deleteStatus === 200 && receipt.absentStatus === 404,
       "unconfirmed or late deadline removal");
     a.allowed = false;
     revokeStatus = receipt.deleteStatus;
-    expiry = { before, attemptedOffsetMs: receipt.attemptedAt - deadline,
-      removedOffsetMs: receipt.removedAt - deadline, absentStatus: receipt.absentStatus, mediaBuild };
+    expiry = { mode: deadlineMode, before, originalStopped: true,
+      replacementOffsetMs: second.spawnedAt - deadline, attemptedOffsetMs: receipt.attemptedAt - deadline,
+      removedOffsetMs: receipt.removedAt - deadline, replacementToConfirmedMs: receipt.removedAt - second.spawnedAt,
+      absentStatus: receipt.absentStatus, mediaBuild };
   } else {
     a.allowed = false;
     const deleteA = () => request(a.deleteUrl, { method: "DELETE" });
