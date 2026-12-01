@@ -259,9 +259,21 @@ paths:
     const [x, y] = await Promise.all([stats(a.page), stats(b.page)]);
     return a.id && b.id && a.id !== b.id && [x, y].every(z => z.frames > 10 && z.ice === "udp" && z.state === "playing");
   }, "two independently decoded live streams");
-  assert.ok(await visiblyChanged(a.page, av.before) >= 800, "floor pixels did not change");
-  assert.ok(await visiblyChanged(b.page, bv.before) >= 800, "upright pixels did not change");
-  const pairedScreens = evidenceDir ? await Promise.all([a, b].map(v => canvas(v.page).screenshot({ timeout: 4000 }))) : null;
+  // Chrome can suspend drawing in a background tab even while its WebRTC receiver decodes.
+  // Bring each receiver to the foreground and wait for real pixels rather than sampling one early frame.
+  async function provePlane(view, mode) {
+    stage = mode + " visual evidence";
+    await view.viewer.page.bringToFront();
+    let changed = 0;
+    await until(async () => {
+      changed = await visiblyChanged(view.viewer.page, view.before);
+      return changed >= 800;
+    }, mode + " canvas pixel change");
+    const image = evidenceDir ? await canvas(view.viewer.page).screenshot({ timeout: 4000 }) : null;
+    return { changed, image };
+  }
+  const floor = await provePlane(av, "floor"), upright = await provePlane(bv, "upright");
+  const pairedScreens = evidenceDir ? [floor.image, upright.image] : null;
   stage = "isolated revocation";
   a.allowed = false;
   const clock = Date.now();
@@ -285,7 +297,8 @@ paths:
   if (!useZlm) assert.equal((await brokerStatus(sessionPath(b.id))).status, 200, "other viewer session missing");
   assert.ok(await ingest(), "shared RTSP ingest stopped");
   const report = { gateway: useZlm ? zlmImage : "MediaMTX v1.21.3", twoViews: ["floor", "upright"], candidateProtocol: "udp",
-    bothMs, removedMs, observationMs: Date.now() - clock, revokeStatus: kick.status, retryStatus: denied,
+    bothMs, changedPixels: { floor: floor.changed, upright: upright.changed },
+    removedMs, observationMs: Date.now() - clock, revokeStatus: kick.status, retryStatus: denied,
     aDelta: a1.frames - a0.frames, aCounterMode: a0.sampled && a1.sampled ? "actual-samples" : "peer-closed",
     bDelta: b1.frames - b0.frames, ingestReady: true };
   if (pairedScreens) {
