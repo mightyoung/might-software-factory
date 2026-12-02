@@ -125,3 +125,44 @@ test("Studio plays video on a model face, floor and freestanding plane without p
   await expect(video).toHaveCount(0);
   await expect.poll(showsVideo).toBe(false);
 });
+
+test("an old floor preview error does not cancel a loading upright replacement", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#status")).toContainText("三维视口已就绪");
+  await page.getByText("场景视频预览", { exact: true }).click();
+  const mode = page.getByLabel("放置方式");
+  const file = page.getByLabel("本地视频", { exact: true });
+  const apply = page.getByRole("button", { name: "应用视频" });
+  const stop = page.getByRole("button", { name: "停止视频" });
+  const status = page.locator("#surface-status");
+  const videos = page.locator("#surface-preview video");
+  await mode.selectOption("floor");
+  await file.setInputFiles({ name: "floor.webm", mimeType: "video/webm", buffer: generated });
+  await apply.click();
+  await expect(status).toHaveText("播放中：地面覆盖。");
+
+  await page.evaluate(() => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (!this.classList.contains("surface-media")) return play.call(this);
+      HTMLMediaElement.prototype.play = play;
+      return new Promise(resolve => {
+        window.resumeSurfaceReplacement = () => resolve(play.call(this));
+      });
+    };
+  });
+  await mode.selectOption("upright");
+  await file.setInputFiles({ name: "upright.webm", mimeType: "video/webm", buffer: generated });
+  await apply.click();
+  await expect(status).toHaveText("正在读取本地视频…");
+  await expect(videos).toHaveCount(2);
+  await videos.first().dispatchEvent("error");
+  await expect(videos).toHaveCount(1);
+  await expect(status).toHaveText("正在读取本地视频…");
+  await expect(stop).toBeEnabled();
+  await page.evaluate(() => { window.resumeSurfaceReplacement(); });
+  await expect(status).toHaveText("播放中：场景竖放。");
+  await expect(videos).toHaveCount(1);
+  await stop.click();
+  await expect(videos).toHaveCount(0);
+});
