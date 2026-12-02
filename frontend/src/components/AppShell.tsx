@@ -72,7 +72,13 @@ function QuickNavigation({ session, menu, onClose }: Pick<AppShellProps, "sessio
     }}>
     <h2 id="quick-navigation-title">快捷导航</h2>
     <input ref={search} type="search" aria-label="搜索页面" placeholder="输入台账或模块名称…" value={query}
-      onChange={event => setQuery(event.target.value)} />
+      onChange={event => setQuery(event.target.value)}
+      onKeyDown={event => {
+        if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+          || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !term || results.length !== 1) return;
+        event.preventDefault();
+        dialog.current?.querySelector<HTMLAnchorElement>("a[href]")?.click();
+      }} />
     {results.length ? <ul>{results.map(([key, { path, label }]) => <li key={key}>
       <RouteLink to={tenantPath(session.tenant.id, path)} onNavigate={onClose}>{label}</RouteLink>
     </li>)}</ul> : <p role="status">没有匹配的页面</p>}

@@ -135,6 +135,39 @@ describe("已登录时的应用路由与导航", () => {
     }
   });
 
+  it("only opens a single explicit quick search match on Enter outside composition", async () => {
+    const dialog = HTMLDialogElement.prototype;
+    const showModal = dialog.showModal, close = dialog.close;
+    dialog.showModal = function () { this.setAttribute("open", ""); };
+    dialog.close = function () { this.removeAttribute("open"); };
+    try {
+      renderSignedIn("demo.manager");
+      await screen.findByRole("link", { name: "排查任务" });
+      const opener = screen.getByRole("button", { name: "快捷导航" });
+      opener.focus();
+      fireEvent.keyDown(opener, { key: "k", ctrlKey: true });
+      const modal = screen.getByRole("dialog", { name: "快捷导航" });
+      const search = within(modal).getByRole("searchbox");
+      for (const [term, count] of [["", 0], ["管", 2], ["任务不存在", 0]] as const) {
+        fireEvent.change(search, { target: { value: term } });
+        if (term) expect(within(modal).queryAllByRole("link")).toHaveLength(count);
+        fireEvent.keyDown(search, { key: "Enter" });
+        expect(modal).toBeVisible();
+      }
+      fireEvent.change(search, { target: { value: "排查任务" } });
+      fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+      fireEvent.keyDown(search, { key: "Enter", keyCode: 229 });
+      expect(modal).toBeVisible();
+      fireEvent.keyDown(search, { key: "Enter" });
+      expect(modal).not.toBeInTheDocument();
+      expect(window.location.pathname).toBe(`${T}/safety/inspections`);
+    } finally {
+      cleanup();
+      dialog.showModal = showModal;
+      dialog.close = close;
+    }
+  });
+
   it("renders authorized nested sidebar and quick navigation destinations", async () => {
     const adapter = createSyntheticSessionAdapter({ signedInAs: "demo.safety" });
     const loadMenu = vi.fn<SessionAdapter["loadMenu"]>().mockResolvedValue({

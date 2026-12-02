@@ -353,7 +353,17 @@ test("台账配置保存、比较、恢复、独立复制与显式发布支持 A
   await expect(leave).toHaveCount(0);
   await expect(quick).toBeVisible();
   await expect(quickTarget).toBeFocused();
-  await page.keyboard.press("Enter");
+  const quickSearch = quick.getByRole("searchbox");
+  await quickSearch.fill("生产安全");
+  await expect(quick.getByRole("link")).toHaveCount(1);
+  await quickSearch.press("Enter");
+  await expect(stay).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(leave).toHaveCount(0);
+  await expect(quickSearch).toBeFocused();
+  await expect(page.getByLabel("台账名称")).toHaveValue("回退后继续编辑");
+  await quickSearch.press("Enter");
+  await expect(stay).toBeFocused();
   await confirmLeave.click();
   await expect(quick).toHaveCount(0);
   expect(nativeLeaveDialogs).toEqual([]);
