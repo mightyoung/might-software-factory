@@ -415,6 +415,23 @@ test("侧栏折叠刷新保留，快捷导航在双主题支持完整键盘焦�
   }
 });
 
+test("快捷导航仅在搜索到唯一页面时按回车打开", async ({ page }) => {
+  await signIn(page);
+  const trigger = page.getByRole("button", { name: "快捷导航" });
+  await trigger.click();
+  const modal = page.getByRole("dialog", { name: "快捷导航" });
+  const search = modal.getByRole("searchbox");
+  await search.fill("不存在的页面");
+  await search.press("Enter");
+  await expect(modal.getByRole("status")).toHaveText("没有匹配的页面");
+  await search.fill("隐患管理");
+  await expect(modal.getByRole("link")).toHaveCount(1);
+  await search.press("Enter");
+  await expect(modal).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(page).toHaveURL(/\/t\/[^/]+\/safety\/findings$/);
+});
+
 test("编译后的 Astryx 品牌变量在明暗主题保持同源", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "登录" })).toBeVisible();
