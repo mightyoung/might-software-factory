@@ -34,13 +34,16 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
     pending = undefined;
     stale.dispose();
   }
+  function discardActive() {
+    if (!active) return;
+    const stale = active;
+    active = undefined;
+    engine?.clearVideoSurface();
+    stale.dispose();
+  }
   function clear(message: string) {
     discardPending();
-    if (active) {
-      engine?.clearVideoSurface();
-      active.dispose();
-      active = undefined;
-    }
+    discardActive();
     stop.disabled = true;
     status.textContent = message;
   }
@@ -152,7 +155,14 @@ export function mountSurfacePreview(form: HTMLFormElement, engine: SurfacePort |
       if (active) active.dispose();
       active = candidate;
       pending = undefined;
-      video.onerror = () => { if (active === candidate) clear("视频已中断，已移除视频画面。"); };
+      video.onerror = () => {
+        if (active !== candidate) return;
+        discardActive();
+        if (!pending) {
+          stop.disabled = true;
+          status.textContent = "视频已中断，已移除视频画面。";
+        }
+      };
       status.textContent = placement ? `播放中：${placement.mode === "floor" ? "地面覆盖" : "场景竖放"}。`
         : `播放中：${target?.label} · ${targetFace}。`;
     } catch {
