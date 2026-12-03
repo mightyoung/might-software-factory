@@ -19,6 +19,9 @@ it("reads a visible cell once and keeps controls tied to the stable record id af
   };
   const first = [{ id: "a", name: "甲" }, { id: "b", name: "乙" }];
   const view = render(<LedgerTable {...props} rows={first} />);
+  const scrollRegion = screen.getByRole("region", { name: "台账表格" });
+  expect(scrollRegion).toHaveAttribute("tabindex", "0");
+  expect(within(scrollRegion).getByRole("table")).toBeInTheDocument();
   expect(screen.getByText("乙")).toHaveAttribute("title", "乙");
   expect(read.mock.calls).toEqual([[first[0]], [first[1]]]);
   const replacement = [{ id: "b", name: "乙更新" }, first[0]!];

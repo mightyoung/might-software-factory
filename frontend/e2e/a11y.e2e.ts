@@ -68,6 +68,28 @@ test("台账支持键盘逐行勾选、查看部分选中状态及整页切换",
   }
 });
 
+test("窄视口台账可以用键盘横向浏览，且不会撑宽整个页面", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 900 });
+  await signIn(page);
+  const tableRegion = page.getByRole("region", { name: "台账表格" });
+  const selectPage = page.getByRole("checkbox", { name: "选择本页记录" });
+  await expect.poll(() => page.evaluate(() =>
+    document.documentElement.scrollWidth - document.documentElement.clientWidth
+  )).toBe(0);
+  await selectPage.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(tableRegion).toBeFocused();
+  await expect(tableRegion).toHaveCSS("outline-style", "solid");
+  expect(await tableRegion.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
+  const scrollBefore = await tableRegion.evaluate(el => el.scrollLeft);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => tableRegion.evaluate(el => el.scrollLeft)).toBeGreaterThan(scrollBefore);
+  await page.keyboard.press("Tab");
+  await expect(selectPage).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(selectPage).toBeChecked();
+});
+
 test("查询框可用键盘清除编号，且仅提交状态会写入 URL 并可前进后退", async ({ page }) => {
   await signIn(page);
   const rawQuery = "?tag=%2f&tag=%2F&flag=&q=a+b";
