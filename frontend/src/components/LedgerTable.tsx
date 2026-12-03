@@ -51,7 +51,7 @@ export function LedgerTable<T extends RowData>({
   const pageSelection = selectedCount === 0 ? false : selectedCount === visibleRows.length ? true : "indeterminate";
 
   return (
-    <div className="table-scroll-region">
+    <div className="table-scroll-region" role="region" aria-label="台账表格" tabIndex={0}>
       <table className="ledger-table">
         <thead>
           <tr>
