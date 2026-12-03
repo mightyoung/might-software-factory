@@ -12,6 +12,8 @@
 
 [可配置台账入口](modules/ledger/README.md) → [功能卡](features/F-001.md) → [决定与证据](decisions/D-001.md)。目前只有这一条主题，不预建空模块。模块页只是按业务主题找资料，可跨主题互链，不是权限边界；当前状态看工作台，业务详情看原卡。
 
+[长周期记忆试点评估](memory-pilot.md)：现有证据、维护规则和下一轮对照方法。
+
 ## 按角色查权限
 
 [统一角色台账](governance/roles.md) · [功能权限](governance/function-access.md) · [数据权限](governance/data-access.md)。任务卡引用角色编号、指定受派身份、范围与产物，不重抄授权矩阵。
